@@ -1,12 +1,14 @@
 # Plan: FridaScope MVP
 
-> Hand-off plan for Cursor (coding agent). Goal: a working Inspeckage-like
+> Phased breakdown and acceptance gate: `fridascope-phased-plan.md` (sub-issues of #1; scope acceptance pending).
+>
+> Hand-off plan. Goal: a working Inspeckage-like
 > Android API tracer on Frida, usable standalone on the phone or connected to
 > a PC, with a live API report and an MCP server.
 
 ## Context
 
-- Device: Google Pixel 10 Pro / XL, Android 17, KernelSU Next (rooted).
+- Device: Google Pixel 11 Pro XL (rooted).
 - Inspiration: Inspeckage (Xposed-based dynamic analysis + web report) — but
   Frida-based, so it also sees native calls, and with MCP exposure.
 - Decision already taken (2026-11-21): **Frida, not LSPosed/Xposed**, because
