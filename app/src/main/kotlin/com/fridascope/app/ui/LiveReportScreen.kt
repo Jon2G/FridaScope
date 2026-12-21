@@ -96,6 +96,7 @@ fun LiveReportScreen(
     val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
     val reportFilter by vm.reportFilter.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
+    val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
     val viewingSaved by vm.viewingSavedSession.collectAsStateWithLifecycle()
 
     var showSessionsSheet by remember { mutableStateOf(false) }
@@ -607,6 +608,7 @@ fun LiveReportScreen(
     if (showSessionsSheet) {
         SavedSessionsSheet(
             sessions = savedSessions,
+            storageStats = sessionStorageStats,
             activeViewedSessionId = viewingSaved?.sessionId,
             onDismiss = { showSessionsSheet = false },
             onRefresh = { vm.refreshSavedSessions() },
@@ -618,6 +620,12 @@ fun LiveReportScreen(
                 showSessionsSheet = false
                 pendingExportSessionId = sessionId
                 exportLauncher.launch(vm.suggestedExportFileName(sessionId))
+            },
+            onDeleteSession = { sessionId ->
+                vm.deleteSavedSession(sessionId)
+            },
+            onClearAllSessions = {
+                vm.clearSavedSessions()
             },
             onReturnToLive = {
                 showSessionsSheet = false

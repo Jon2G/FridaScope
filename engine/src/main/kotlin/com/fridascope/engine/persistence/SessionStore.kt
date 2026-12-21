@@ -3,12 +3,14 @@ package com.fridascope.engine.persistence
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
+import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.redaction.SecretRedactor
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -17,13 +19,25 @@ import java.time.Instant
 import java.time.OffsetDateTime
 
 /**
- * Atomic canonical JSON persistence for redacted trace sessions.
+ * Atomic canonical JSON persistence for redacted trace sessions with bounded retention.
  */
 class SessionStore(
     private val sessionsDir: File,
+    val maxSessions: Int = DEFAULT_MAX_SESSIONS,
+    val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
 ) {
     companion object {
+        const val DEFAULT_MAX_SESSIONS: Int = 50
+        const val DEFAULT_MAX_TOTAL_BYTES: Long = 50L * 1024L * 1024L
+        internal const val STALE_TMP_MAX_AGE_MS: Long = 5L * 60L * 1000L
+        private const val HEADER_PEEK_BYTES: Int = 4096
         private val VALID_SESSION_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,64}$""")
+        private val STARTED_AT_FIELD_REGEX = Regex(""""started_at"\s*:\s*"([^"]+)"""")
+    }
+
+    init {
+        require(maxSessions >= 1) { "maxSessions must be >= 1, got $maxSessions" }
+        require(maxTotalBytes >= 1L) { "maxTotalBytes must be >= 1, got $maxTotalBytes" }
     }
 
     private val writeLock = Any()
@@ -33,6 +47,13 @@ class SessionStore(
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
+
+    private data class PruneCandidate(
+        val file: File,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long,
+        val startedAt: Instant?,
+    )
 
     fun sessionFile(sessionId: String): File {
         validateSessionId(sessionId)
@@ -74,8 +95,67 @@ class SessionStore(
                 runCatching { Files.deleteIfExists(tmpFile.toPath()) }
                 throw err
             }
+            pruneToBoundsLocked(protectedSessionId = redacted.sessionId)
         }
         return targetFile
+    }
+
+    fun pruneToBounds(protectedSessionId: String? = null): Int {
+        if (protectedSessionId != null) {
+            validateSessionId(protectedSessionId)
+        }
+        return synchronized(writeLock) {
+            pruneToBoundsLocked(protectedSessionId = protectedSessionId)
+        }
+    }
+
+    fun deleteSession(sessionId: String): Boolean {
+        val targetFile = sessionFile(sessionId)
+        return synchronized(writeLock) {
+            val tmpFile = File(sessionsDir, "$sessionId.json.tmp")
+            runCatching { Files.deleteIfExists(tmpFile.toPath()) }
+            runCatching { Files.deleteIfExists(targetFile.toPath()) }.getOrDefault(false)
+        }
+    }
+
+    fun clearAllSessions(): Int = synchronized(writeLock) {
+        if (!sessionsDir.exists() || !sessionsDir.isDirectory) {
+            return 0
+        }
+        val files = sessionsDir.listFiles() ?: return 0
+        var deletedSessions = 0
+        for (file in files) {
+            if (!file.isFile) continue
+            when {
+                isSessionJsonFile(file) -> {
+                    if (runCatching { Files.deleteIfExists(file.toPath()) }.getOrDefault(false)) {
+                        deletedSessions += 1
+                    }
+                }
+                file.name.endsWith(".tmp") -> {
+                    runCatching { Files.deleteIfExists(file.toPath()) }
+                }
+            }
+        }
+        deletedSessions
+    }
+
+    fun storageStats(): SessionStorageStats = synchronized(writeLock) {
+        if (!sessionsDir.exists() || !sessionsDir.isDirectory) {
+            return SessionStorageStats(
+                sessionCount = 0,
+                totalBytes = 0L,
+                maxSessions = maxSessions,
+                maxTotalBytes = maxTotalBytes,
+            )
+        }
+        val jsonFiles = sessionsDir.listFiles { file -> isSessionJsonFile(file) } ?: emptyArray()
+        SessionStorageStats(
+            sessionCount = jsonFiles.size,
+            totalBytes = jsonFiles.sumOf { it.length() },
+            maxSessions = maxSessions,
+            maxTotalBytes = maxTotalBytes,
+        )
     }
 
     fun loadSession(sessionId: String): SessionReport? {
@@ -90,9 +170,7 @@ class SessionStore(
         if (!sessionsDir.exists() || !sessionsDir.isDirectory) {
             return emptyList()
         }
-        val candidates = sessionsDir.listFiles { file ->
-            file.isFile && file.name.endsWith(".json") && !file.name.endsWith(".tmp")
-        } ?: return emptyList()
+        val candidates = sessionsDir.listFiles { file -> isSessionJsonFile(file) } ?: return emptyList()
 
         return candidates.mapNotNull { file ->
             val report = runCatching {
@@ -117,6 +195,75 @@ class SessionStore(
                 .thenBy { it.sessionId }
         )
     }
+
+    private fun pruneToBoundsLocked(protectedSessionId: String?): Int {
+        if (!sessionsDir.exists() || !sessionsDir.isDirectory) {
+            return 0
+        }
+        val allFiles = sessionsDir.listFiles() ?: return 0
+        val nowMs = System.currentTimeMillis()
+
+        val jsonFiles = ArrayList<File>()
+        for (file in allFiles) {
+            if (!file.isFile) continue
+            if (file.name.endsWith(".tmp")) {
+                if (nowMs - file.lastModified() > STALE_TMP_MAX_AGE_MS) {
+                    runCatching { Files.deleteIfExists(file.toPath()) }
+                }
+            } else if (isSessionJsonFile(file)) {
+                jsonFiles.add(file)
+            }
+        }
+
+        var count = jsonFiles.size
+        var totalBytes = jsonFiles.sumOf { it.length() }
+        if (count <= maxSessions && totalBytes <= maxTotalBytes) {
+            return 0
+        }
+
+        val protectedFileName = protectedSessionId?.let { "$it.json" }
+        val candidates = jsonFiles.map { file ->
+            PruneCandidate(
+                file = file,
+                sizeBytes = file.length(),
+                lastModifiedMs = file.lastModified(),
+                startedAt = extractStartedAtOrNull(file),
+            )
+        }.sortedWith(
+            compareBy<PruneCandidate> { it.startedAt ?: Instant.ofEpochMilli(it.lastModifiedMs) }
+                .thenBy { it.lastModifiedMs }
+                .thenBy { it.file.name }
+        )
+
+        var deleted = 0
+        for (candidate in candidates) {
+            if (count <= maxSessions && totalBytes <= maxTotalBytes) {
+                break
+            }
+            if (protectedFileName != null && candidate.file.name == protectedFileName) {
+                continue
+            }
+            val removed = runCatching { Files.deleteIfExists(candidate.file.toPath()) }.getOrDefault(false)
+            if (removed) {
+                count -= 1
+                totalBytes = (totalBytes - candidate.sizeBytes).coerceAtLeast(0L)
+                deleted += 1
+            }
+        }
+        return deleted
+    }
+
+    private fun isSessionJsonFile(file: File): Boolean =
+        file.isFile && file.name.endsWith(".json") && !file.name.endsWith(".tmp")
+
+    private fun extractStartedAtOrNull(file: File): Instant? = runCatching {
+        val buf = ByteArray(HEADER_PEEK_BYTES)
+        val read = FileInputStream(file).use { fis -> fis.read(buf) }
+        if (read <= 0) return null
+        val header = String(buf, 0, read, Charsets.UTF_8)
+        val match = STARTED_AT_FIELD_REGEX.find(header) ?: return null
+        parseTimestampOrNull(match.groupValues[1])
+    }.getOrNull()
 
     private fun validateSessionId(sessionId: String) {
         require(VALID_SESSION_ID_REGEX.matches(sessionId)) {

@@ -8,12 +8,16 @@ import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.persistence.SessionStore
 import com.fridascope.engine.redaction.RedactingLogger
 import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
 import kotlinx.serialization.json.Json
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -29,6 +33,9 @@ class TraceEngineTest {
         var lastScriptSource: String? = null
         var lastCallback: NativeSessionCallback? = null
         var closedCount = 0
+        var closeLatch: CountDownLatch? = null
+        var nextStartFailure: Throwable? = null
+        var nextPid = 12345
         var processesToReturn: List<RunningProcessInfo> = emptyList()
         var enumerateFailure: Throwable? = null
 
@@ -51,11 +58,17 @@ class TraceEngineTest {
             lastAttachMode = attachMode
             lastScriptSource = scriptSource
             lastCallback = callback
+            nextStartFailure?.let { err ->
+                nextStartFailure = null
+                throw err
+            }
+            val assignedPid = nextPid
             return object : ActiveTransportSession {
-                override val pid: Int = 12345
+                override val pid: Int = assignedPid
                 override fun postMessage(messageJson: String) {}
                 override fun close() {
                     closedCount += 1
+                    closeLatch?.countDown()
                 }
             }
         }
@@ -402,5 +415,207 @@ class TraceEngineTest {
         assertNull(parsed[1].identifier)
         assertFalse(parsed[1].name.contains("CANARY_JSON_PROC"))
         assertTrue(parsed[1].name.contains(SecretRedactor.MARKER_TOKEN))
+    }
+
+    @Test
+    fun serverTerminatedMidTracePersistsPartialSessionSetsActionableErrorReleasesHandlesAndRecovers() {
+        val dir = Files.createTempDirectory("fridascope-fault-server-").toFile()
+        try {
+            val store = SessionStore(dir)
+            val fake = FakeTransport()
+            val closeLatch = CountDownLatch(1)
+            fake.closeLatch = closeLatch
+            var nowTick = 0
+            val timestamps = listOf(
+                "2026-12-21T08:00:00Z", // session 1 start
+                "2026-12-21T08:00:12Z", // session 1 server-terminated detach
+                "2026-12-21T08:01:00Z", // session 2 start after recovery
+                "2026-12-21T08:01:30Z", // session 2 stop
+            )
+            val engine = TraceEngine(
+                transport = fake,
+                scriptLoader = { "// stub" },
+                nowIsoProvider = { timestamps[nowTick.coerceAtMost(timestamps.lastIndex)].also { nowTick++ } },
+                sessionStore = store,
+                checkpointIntervalMs = 60_000L,
+            )
+
+            val session1Id = engine.startTrace(
+                packageName = "com.fridascope.fixture",
+                attachMode = AttachMode.SPAWN,
+                profiles = setOf(HookProfile.NETWORK, HookProfile.CRYPTO),
+            ).getOrThrow()
+
+            val cb1 = assertNotNull(fake.lastCallback)
+            cb1.onScriptMessage(
+                """{"type":"send","payload":{"kind":"event","category":"network","api":"OkHttp.enqueue","args":{"url":"https://api.example.com/data","host":"api.example.com","Authorization":"Bearer CANARY_DISCONNECT_TOK"}}}"""
+            )
+            cb1.onScriptMessage(
+                """{"type":"send","payload":{"kind":"event","category":"crypto","api":"Cipher.doFinal","args":{"algorithm":"AES/GCM/NoPadding"}}}"""
+            )
+
+            // Inject frida-server termination mid-trace
+            cb1.onSessionDetached("server-terminated", "connection closed unexpectedly")
+
+            val detachedState = engine.state.value
+            assertEquals(TraceStatus.STOPPED, detachedState.status)
+            assertNull(detachedState.pid)
+            assertEquals(
+                "frida-server disconnected (server-terminated); partial session saved.",
+                detachedState.lastError,
+            )
+            assertEquals(1, detachedState.detections.size)
+            assertEquals("session-detach", detachedState.detections[0].kind)
+            assertEquals("server-terminated", detachedState.detections[0].signal)
+            assertEquals("connection closed unexpectedly", detachedState.detections[0].detail)
+
+            // Native handle teardown must execute asynchronously off the detach thread
+            assertTrue(closeLatch.await(2, TimeUnit.SECONDS), "Expected native session handle close() on disconnect")
+            assertEquals(1, fake.closedCount)
+
+            // Partial report must be persisted atomically with all captured events and zero secrets
+            val persisted1 = assertNotNull(engine.loadSavedSession(session1Id))
+            assertEquals("2026-12-21T08:00:00Z", persisted1.startedAt)
+            assertEquals("2026-12-21T08:00:12Z", persisted1.stoppedAt)
+            assertEquals(2, persisted1.events.size)
+            assertEquals(1, persisted1.detections.size)
+            assertEquals("session-detach", persisted1.detections[0].kind)
+            assertEquals("server-terminated", persisted1.detections[0].signal)
+            val rawJson1 = store.sessionFile(session1Id).readText(Charsets.UTF_8)
+            assertFalse(rawJson1.contains("CANARY_DISCONNECT_TOK"))
+            assertTrue(rawJson1.contains(SecretRedactor.MARKER_AUTHORIZATION))
+
+            // Immediate fresh startTrace() must succeed once frida-server restarts
+            fake.nextPid = 54321
+            val session2Id = engine.startTrace(
+                packageName = "com.fridascope.fixture",
+                attachMode = AttachMode.ATTACH,
+                profiles = setOf(HookProfile.LIFECYCLE),
+            ).getOrThrow()
+
+            val recoveredState = engine.state.value
+            assertEquals(TraceStatus.RUNNING, recoveredState.status)
+            assertEquals(session2Id, recoveredState.sessionId)
+            assertEquals(54321, recoveredState.pid)
+            assertNull(recoveredState.lastError)
+
+            val cb2 = assertNotNull(fake.lastCallback)
+            cb2.onScriptMessage(
+                """{"type":"send","payload":{"kind":"event","category":"lifecycle","api":"Activity.onResume","args":{"activity":"MainActivity"}}}"""
+            )
+            val report2 = assertNotNull(engine.stopTrace())
+            assertEquals(1, report2.events.size)
+            assertEquals(2, engine.listSavedSessions().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun processTerminatedFinalizesSessionRecordsDetectionsAndLeaksNoCheckpointThreads() {
+        val dir = Files.createTempDirectory("fridascope-fault-proc-").toFile()
+        try {
+            val store = SessionStore(dir)
+            val fake = FakeTransport()
+            val closeLatch = CountDownLatch(1)
+            fake.closeLatch = closeLatch
+            var nowTick = 0
+            val timestamps = listOf("2026-12-21T09:00:00Z", "2026-12-21T09:00:08Z")
+            val engine = TraceEngine(
+                transport = fake,
+                scriptLoader = { "// stub" },
+                nowIsoProvider = { timestamps[nowTick.coerceAtMost(timestamps.lastIndex)].also { nowTick++ } },
+                sessionStore = store,
+                checkpointIntervalMs = 50L,
+            )
+
+            val sessionId = engine.startTrace("com.fridascope.fixture", AttachMode.ATTACH, HookProfile.ALL).getOrThrow()
+            val cb = assertNotNull(fake.lastCallback)
+            cb.onScriptMessage(
+                """{"type":"send","payload":{"kind":"event","category":"file","api":"FileOutputStream.<init>","args":{"path":"/data/local/tmp/out.txt"}}}"""
+            )
+
+            cb.onSessionDetached("process-terminated", "Target force-stopped")
+
+            val state = engine.state.value
+            assertEquals(TraceStatus.STOPPED, state.status)
+            assertNull(state.pid)
+            assertNull(state.lastError)
+            assertEquals(1, state.detections.size)
+            assertEquals("session-detach", state.detections[0].kind)
+            assertEquals("process-terminated", state.detections[0].signal)
+
+            assertTrue(closeLatch.await(2, TimeUnit.SECONDS), "Expected active handle release on process-terminated")
+            assertEquals(1, fake.closedCount)
+
+            val persisted = assertNotNull(engine.loadSavedSession(sessionId))
+            assertEquals("2026-12-21T09:00:08Z", persisted.stoppedAt)
+            assertEquals(1, persisted.events.size)
+            assertEquals(1, persisted.detections.size)
+
+            // Verify checkpoint scheduler thread shuts down with no leaks
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < deadline &&
+                Thread.getAllStackTraces().keys.any { it.name == "fridascope-checkpoint-$sessionId" }
+            ) {
+                Thread.sleep(15L)
+            }
+            assertTrue(
+                Thread.getAllStackTraces().keys.none { it.name == "fridascope-checkpoint-$sessionId" },
+                "Checkpoint thread leaked after process-terminated detach",
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedScriptInjectionDuringSpawnTransitionsToErrorRecordsDetectionAndAllowsSubsequentTraces() {
+        val dir = Files.createTempDirectory("fridascope-fault-spawn-").toFile()
+        try {
+            val store = SessionStore(dir)
+            val fake = FakeTransport()
+            fake.nextStartFailure = RuntimeException("Failed to load Frida script: SyntaxError with Bearer CANARY_SCRIPT_ERR")
+
+            val engine = TraceEngine(
+                transport = fake,
+                scriptLoader = { "// broken script" },
+                nowIsoProvider = { "2026-12-21T10:00:00Z" },
+                sessionStore = store,
+                checkpointIntervalMs = 60_000L,
+            )
+
+            val failedResult = engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.ALL)
+            assertTrue(failedResult.isFailure)
+
+            val errState = engine.state.value
+            assertEquals(TraceStatus.ERROR, errState.status)
+            assertNull(errState.pid)
+            val errMsg = assertNotNull(errState.lastError)
+            assertFalse(errMsg.contains("CANARY_SCRIPT_ERR"))
+            assertTrue(errMsg.contains(SecretRedactor.MARKER_AUTHORIZATION))
+            assertEquals(1, errState.detections.size)
+            assertEquals("session-start-error", errState.detections[0].kind)
+            assertEquals("frida-start-error", errState.detections[0].signal)
+            assertFalse(errState.detections[0].detail.contains("CANARY_SCRIPT_ERR"))
+            assertEquals(0, fake.closedCount)
+
+            // Subsequent trace must succeed cleanly without stale error state or leaked handles
+            fake.nextPid = 24680
+            val okResult = engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, setOf(HookProfile.NETWORK))
+            assertTrue(okResult.isSuccess)
+            val runningState = engine.state.value
+            assertEquals(TraceStatus.RUNNING, runningState.status)
+            assertEquals(24680, runningState.pid)
+            assertNull(runningState.lastError)
+            assertTrue(runningState.detections.isEmpty())
+
+            val stopped = assertNotNull(engine.stopTrace())
+            assertEquals(okResult.getOrThrow(), stopped.sessionId)
+            assertEquals(1, fake.closedCount)
+            assertEquals(1, engine.listSavedSessions().size)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -295,9 +295,15 @@ class SessionStoreTest {
         cb.onSessionDetached("process-terminated", "SIGSEGV in target")
 
         assertEquals(TraceStatus.STOPPED, engine.state.value.status)
-        assertEquals(store.sessionFile(sessionId).absolutePath, engine.state.value.persistedSessionPath)
+        assertNull(engine.state.value.lastError)
+        assertTrue(
+            waitUntil(2_000L) {
+                engine.state.value.persistedSessionPath == store.sessionFile(sessionId).absolutePath
+            },
+            "Expected detach cleanup thread to persist final report and update persistedSessionPath",
+        )
 
-        val persisted = assertNotNull(store.loadSession(sessionId))
+        val persisted = assertNotNull(engine.loadSavedSession(sessionId))
         assertEquals("2026-12-21T04:00:15Z", persisted.stoppedAt)
         assertEquals(1, persisted.events.size)
         assertEquals(SecretRedactor.MARKER_TOKEN, persisted.events[0].args["extra_value"])
@@ -424,6 +430,157 @@ class SessionStoreTest {
         assertFailsWith<IllegalArgumentException> {
             engine.exportSessionJson("../traversal")
         }
+    }
+
+    @Test
+    fun retentionPrunesOldestByMaxSessionsPreservesProtectedAndCleansStaleTmpOnly() = withTempDir { dir ->
+        val store = SessionStore(dir, maxSessions = 3, maxTotalBytes = 10L * 1024L * 1024L)
+
+        // Fresh stray .tmp (must NOT be deleted by pruneToBounds) and stale .tmp (>5 min old, MUST be cleaned)
+        val freshTmp = File(dir, "in_flight.json.tmp").apply { writeText("partial", Charsets.UTF_8) }
+        val staleTmp = File(dir, "abandoned.json.tmp").apply {
+            writeText("abandoned", Charsets.UTF_8)
+            setLastModified(System.currentTimeMillis() - (10L * 60L * 1000L))
+        }
+
+        for (i in 1..5) {
+            store.saveAtomic(
+                SessionReport(
+                    sessionId = "sess_$i",
+                    packageName = "com.example.pkg$i",
+                    startedAt = "2026-12-21T0$i:00:00Z",
+                    stoppedAt = "2026-12-21T0$i:05:00Z",
+                )
+            )
+        }
+
+        val remainingIds = store.listSessions().map { it.sessionId }
+        assertEquals(listOf("sess_5", "sess_4", "sess_3"), remainingIds)
+        assertFalse(store.sessionFile("sess_1").exists())
+        assertFalse(store.sessionFile("sess_2").exists())
+        assertTrue(freshTmp.exists(), "Fresh .tmp file should not be removed during pruneToBounds")
+        assertFalse(staleTmp.exists(), "Stale .tmp file older than 5 minutes should be cleaned")
+
+        // Saving a report whose startedAt is older than existing sessions must still NEVER delete protectedSessionId
+        store.saveAtomic(
+            SessionReport(
+                sessionId = "protected_backdated",
+                packageName = "com.example.protected",
+                startedAt = "2020-01-01T00:00:00Z",
+            )
+        )
+        assertNotNull(store.loadSession("protected_backdated"))
+        assertEquals(3, store.storageStats().sessionCount)
+        assertFalse(store.sessionFile("sess_3").exists())
+    }
+
+    @Test
+    fun retentionPrunesOldestByMaxTotalBytesAndNeverDeletesProtectedSession() = withTempDir { dir ->
+        val sample = SessionReport(
+            sessionId = "measure",
+            packageName = "com.example.bytes",
+            startedAt = "2026-12-21T01:00:00Z",
+            events = (1..8).map { idx ->
+                TraceEvent(
+                    t = idx.toDouble(),
+                    category = "network",
+                    api = "OkHttp.enqueue",
+                    args = mapOf("url" to "https://api.example.com/resource/$idx/${"x".repeat(40)}"),
+                )
+            },
+        )
+        val probeStore = SessionStore(dir)
+        val singleSize = probeStore.saveAtomic(sample).length()
+        probeStore.clearAllSessions()
+
+        // Allow ~2.5 sessions worth of bytes so 3rd save must evict the oldest session
+        val maxBytes = (singleSize * 2L) + (singleSize / 2L)
+        val boundedStore = SessionStore(dir, maxSessions = 50, maxTotalBytes = maxBytes)
+
+        for (i in 1..4) {
+            boundedStore.saveAtomic(
+                sample.copy(
+                    sessionId = "byte_sess_$i",
+                    startedAt = "2026-12-21T0$i:00:00Z",
+                )
+            )
+        }
+
+        val stats = boundedStore.storageStats()
+        assertEquals(2, stats.sessionCount)
+        assertTrue(stats.totalBytes <= maxBytes, "Expected totalBytes (${stats.totalBytes}) <= $maxBytes")
+        assertEquals(50, stats.maxSessions)
+        assertEquals(maxBytes, stats.maxTotalBytes)
+        assertEquals(listOf("byte_sess_4", "byte_sess_3"), boundedStore.listSessions().map { it.sessionId })
+
+        // Even if a single newly saved protected session exceeds maxTotalBytes on its own, it is preserved
+        val tinyBudgetStore = SessionStore(dir, maxSessions = 50, maxTotalBytes = 64L)
+        tinyBudgetStore.saveAtomic(
+            sample.copy(
+                sessionId = "oversized_protected",
+                startedAt = "2026-12-21T10:00:00Z",
+            )
+        )
+        val afterOversized = tinyBudgetStore.listSessions().map { it.sessionId }
+        assertEquals(listOf("oversized_protected"), afterOversized)
+    }
+
+    @Test
+    fun deleteSessionClearAllSessionsAndStorageStatsEnforcePathTraversalAndEngineDelegation() = withTempDir { dir ->
+        val store = SessionStore(dir, maxSessions = 10, maxTotalBytes = 1024L * 1024L)
+        val fake = FakeTransport()
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { "// stub" },
+            nowIsoProvider = { "2026-12-21T07:00:00Z" },
+            sessionStore = store,
+            checkpointIntervalMs = 60_000L,
+        )
+
+        val initialStats = assertNotNull(engine.sessionStorageStats())
+        assertEquals(0, initialStats.sessionCount)
+        assertEquals(0L, initialStats.totalBytes)
+        assertEquals(10, initialStats.maxSessions)
+        assertEquals(1024L * 1024L, initialStats.maxTotalBytes)
+
+        for (i in 1..3) {
+            store.saveAtomic(
+                SessionReport(
+                    sessionId = "manage_$i",
+                    packageName = "com.example.manage$i",
+                    startedAt = "2026-12-21T0$i:00:00Z",
+                )
+            )
+        }
+        val strayTmp = File(dir, "stray.json.tmp").apply { writeText("{}", Charsets.UTF_8) }
+
+        val statsBeforeDelete = assertNotNull(engine.sessionStorageStats())
+        assertEquals(3, statsBeforeDelete.sessionCount)
+        assertTrue(statsBeforeDelete.totalBytes > 0L)
+
+        // Path traversal must be rejected on deleteSession / deleteSavedSession
+        assertFailsWith<IllegalArgumentException> { store.deleteSession("../escape") }
+        assertFailsWith<IllegalArgumentException> { engine.deleteSavedSession("bad/id") }
+
+        assertTrue(engine.deleteSavedSession("manage_2"))
+        assertFalse(engine.deleteSavedSession("manage_2"))
+        assertFalse(store.sessionFile("manage_2").exists())
+        assertEquals(2, store.storageStats().sessionCount)
+
+        val clearedCount = engine.clearSavedSessions()
+        assertEquals(2, clearedCount)
+        assertFalse(strayTmp.exists(), "clearAllSessions should clean leftover .tmp files")
+
+        val statsAfterClear = assertNotNull(engine.sessionStorageStats())
+        assertEquals(0, statsAfterClear.sessionCount)
+        assertEquals(0L, statsAfterClear.totalBytes)
+        assertTrue(engine.listSavedSessions().isEmpty())
+
+        // Engine without SessionStore returns safe defaults
+        val noStoreEngine = TraceEngine(transport = fake, scriptLoader = { "// stub" })
+        assertFalse(noStoreEngine.deleteSavedSession("manage_1"))
+        assertEquals(0, noStoreEngine.clearSavedSessions())
+        assertNull(noStoreEngine.sessionStorageStats())
     }
 
     private fun waitUntil(timeoutMs: Long, condition: () -> Boolean): Boolean {

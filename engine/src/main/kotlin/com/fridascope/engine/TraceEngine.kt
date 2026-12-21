@@ -11,6 +11,7 @@ import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
+import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.SessionStore
@@ -92,6 +93,9 @@ class TraceEngine(
     @Volatile
     private var pendingDisposeAck: CountDownLatch? = null
 
+    @Volatile
+    private var pendingDetachPersist: CountDownLatch? = null
+
     fun pingServer(address: String = DEFAULT_FRIDA_ADDRESS): Result<String> = runCatching {
         transport.pingServer(address)
     }
@@ -138,13 +142,14 @@ class TraceEngine(
 
         val effectiveProfiles = profiles.ifEmpty { HookProfile.ALL }
 
+        awaitPendingDetachPersist()
         val (previousSession, previousExecutor) = detachActiveResourcesLocked()
         shutdownExecutorSafely(previousExecutor)
         closeSessionSafely(previousSession)
 
         val supersededToPersist: Pair<String, SessionReport>? = synchronized(lock) {
             val prevSid = currentSessionId
-            if (prevSid != null && currentStoppedAt == null) {
+            if (prevSid != null && currentStoppedAt == null && _state.value.status == TraceStatus.RUNNING) {
                 currentStoppedAt = nowIsoProvider()
                 dirtyVersion += 1L
                 buildReportLocked()?.let { prevSid to it }
@@ -225,6 +230,9 @@ class TraceEngine(
                 executorToStop = if (currentSessionId == sessionId) {
                     val exec = checkpointExecutor
                     checkpointExecutor = null
+                    if (currentStoppedAt == null) {
+                        currentStoppedAt = nowIsoProvider()
+                    }
                     detections.recordStartError(elapsedSeconds(), safeErr)
                     logger.error(TAG, "Start trace failed for $trimmedPkg", err)
                     publishSnapshot(TraceStatus.ERROR, pid = null, error = safeErr)
@@ -238,6 +246,7 @@ class TraceEngine(
     }
 
     fun stopTrace(): SessionReport? {
+        awaitPendingDetachPersist()
         val (toClose, executorToStop) = detachActiveResourcesLocked()
         shutdownExecutorSafely(executorToStop)
         closeSessionSafely(toClose)
@@ -273,14 +282,40 @@ class TraceEngine(
         buildReportLocked()?.let { json.encodeToString(it) }
     }
 
-    fun listSavedSessions(): List<SessionMetadata> =
-        sessionStore?.listSessions().orEmpty()
+    fun listSavedSessions(): List<SessionMetadata> {
+        awaitPendingDetachPersist()
+        return sessionStore?.listSessions().orEmpty()
+    }
 
-    fun loadSavedSession(sessionId: String): SessionReport? =
-        sessionStore?.loadSession(sessionId)
+    fun loadSavedSession(sessionId: String): SessionReport? {
+        awaitPendingDetachPersist()
+        return sessionStore?.loadSession(sessionId)
+    }
 
-    fun exportSessionJson(sessionId: String): String? =
-        sessionStore?.loadSession(sessionId)?.let { json.encodeToString(it) }
+    fun exportSessionJson(sessionId: String): String? {
+        awaitPendingDetachPersist()
+        return sessionStore?.loadSession(sessionId)?.let { json.encodeToString(it) }
+    }
+
+    fun deleteSavedSession(sessionId: String): Boolean {
+        awaitPendingDetachPersist()
+        return sessionStore?.deleteSession(sessionId) ?: false
+    }
+
+    fun clearSavedSessions(): Int {
+        awaitPendingDetachPersist()
+        return sessionStore?.clearAllSessions() ?: 0
+    }
+
+    fun sessionStorageStats(): SessionStorageStats? {
+        awaitPendingDetachPersist()
+        return sessionStore?.storageStats()
+    }
+
+    private fun awaitPendingDetachPersist() {
+        val latch = pendingDetachPersist ?: return
+        runCatching { latch.await(2, TimeUnit.SECONDS) }
+    }
 
     private fun detachActiveResourcesLocked(): Pair<ActiveTransportSession?, ScheduledExecutorService?> =
         synchronized(lock) {
@@ -384,7 +419,7 @@ class TraceEngine(
 
     private fun handleFridaMessage(sessionId: String, rawMessageJson: String) {
         synchronized(lock) {
-            if (currentSessionId != sessionId) return
+            if (currentSessionId != sessionId || currentStoppedAt != null) return
             runCatching {
                 val root = json.parseToJsonElement(rawMessageJson).jsonObject
                 when (root["type"]?.jsonPrimitive?.contentOrNull) {
@@ -502,8 +537,13 @@ class TraceEngine(
         val toClose: ActiveTransportSession?
         val executorToStop: ScheduledExecutorService?
         val finalReport: SessionReport?
+        val disconnectError: String?
+        val persistLatch: CountDownLatch
         synchronized(lock) {
             if (currentSessionId != sessionId) return
+            if (currentStoppedAt != null && activeSession == null && _state.value.status == TraceStatus.STOPPED) {
+                return
+            }
             detections.recordDetach(elapsedSeconds(), reason, crashSummary)
             if (currentStoppedAt == null) {
                 currentStoppedAt = nowIsoProvider()
@@ -514,27 +554,45 @@ class TraceEngine(
             executorToStop = checkpointExecutor
             checkpointExecutor = null
             val safeReason = SecretRedactor.redactAndTruncate(reason, 128)
+            disconnectError = if (reason == "server-terminated" || reason == "device-lost") {
+                "frida-server disconnected ($safeReason); partial session saved."
+            } else {
+                null
+            }
             logger.warn(TAG, "Session $sessionId detached: $safeReason")
             finalReport = buildReportLocked()
-            publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
+            persistLatch = CountDownLatch(1)
+            pendingDetachPersist = persistLatch
+            publishSnapshot(TraceStatus.STOPPED, pid = null, error = disconnectError)
         }
 
-        shutdownExecutorSafely(executorToStop)
-        if (finalReport != null) {
-            persistFinalReport(sessionId, finalReport)
-            synchronized(lock) {
-                if (currentSessionId == sessionId) {
-                    publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
+        // Perform executor shutdown, atomic persistence, and native handle teardown off Frida's
+        // GLib callback thread so GLib never blocks or re-enters native locks.
+        Thread({
+            try {
+                shutdownExecutorSafely(executorToStop)
+                if (finalReport != null) {
+                    persistFinalReport(sessionId, finalReport)
+                    synchronized(lock) {
+                        if (currentSessionId == sessionId) {
+                            publishSnapshot(TraceStatus.STOPPED, pid = null, error = disconnectError)
+                        }
+                    }
+                }
+            } finally {
+                persistLatch.countDown()
+                synchronized(lock) {
+                    if (pendingDetachPersist === persistLatch) {
+                        pendingDetachPersist = null
+                    }
                 }
             }
-        }
-
-        if (toClose != null) {
-            // Release native handles off Frida's GLib callback thread to avoid signal re-entrancy.
-            Thread({ runCatching { toClose.close() } }, "fridascope-native-cleanup").apply {
-                isDaemon = true
-                start()
+            if (toClose != null) {
+                runCatching { toClose.close() }
             }
+        }, "fridascope-detach-cleanup-$sessionId").apply {
+            isDaemon = true
+            start()
         }
     }
 

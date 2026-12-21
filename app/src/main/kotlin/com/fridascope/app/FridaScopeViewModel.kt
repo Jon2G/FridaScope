@@ -2,18 +2,19 @@ package com.fridascope.app
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.fridascope.engine.TraceEngine
+import com.fridascope.app.root.RootFridaServerManager
+import com.fridascope.app.root.ServerDiagnostics
+import com.fridascope.app.root.ServerHealthKind
+import com.fridascope.app.service.TraceForegroundService
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
+import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.TraceStatus
-import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.RedactingLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,24 +29,23 @@ import java.io.File
 import java.util.Locale
 
 class FridaScopeViewModel(application: Application) : AndroidViewModel(application) {
-    private val logger = RedactingLogger { level, tag, redactedMessage ->
-        when (level) {
-            "ERROR" -> Log.e(tag, redactedMessage)
-            "WARN" -> Log.w(tag, redactedMessage)
-            else -> Log.i(tag, redactedMessage)
-        }
-    }
+    private val app = application as FridaScopeApplication
+    private val logger = app.logger
+    private val engine = app.traceEngine
 
     private val catalogRepository = AppCatalogRepository(application)
-    private val sessionStore = SessionStore(File(application.filesDir, "sessions"))
-
-    private val engine = TraceEngine(
-        sessionStore = sessionStore,
+    private val rootServerManager = RootFridaServerManager(
+        engine = engine,
         logger = logger,
-        mode = "standalone",
     )
 
     val engineState: StateFlow<EngineSnapshot> = engine.state
+
+    private val _serverDiagnostics = MutableStateFlow<ServerDiagnostics?>(null)
+    val serverDiagnostics: StateFlow<ServerDiagnostics?> = _serverDiagnostics.asStateFlow()
+
+    private val _serverActionInProgress = MutableStateFlow<String?>(null)
+    val serverActionInProgress: StateFlow<String?> = _serverActionInProgress.asStateFlow()
 
     private val _serverStatus = MutableStateFlow("Checking 127.0.0.1:27042...")
     val serverStatus: StateFlow<String> = _serverStatus.asStateFlow()
@@ -104,11 +104,18 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val _savedSessions = MutableStateFlow<List<SessionMetadata>>(emptyList())
     val savedSessions: StateFlow<List<SessionMetadata>> = _savedSessions.asStateFlow()
 
+    private val _sessionStorageStats = MutableStateFlow<SessionStorageStats?>(null)
+    val sessionStorageStats: StateFlow<SessionStorageStats?> = _sessionStorageStats.asStateFlow()
+
     private val _viewingSavedSession = MutableStateFlow<SessionReport?>(null)
     val viewingSavedSession: StateFlow<SessionReport?> = _viewingSavedSession.asStateFlow()
 
     init {
         _recentPackages.value = catalogRepository.loadRecents()
+        val livePkg = engine.state.value.packageName
+        if (livePkg.isNotBlank()) {
+            _selectedPackage.value = livePkg
+        }
         refreshInstalledApps()
         refreshSavedSessions()
         checkServerHealth()
@@ -126,6 +133,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     if (snap.status == TraceStatus.STOPPED) {
                         refreshSavedSessions()
+                        if (!snap.lastError.isNullOrBlank()) {
+                            checkServerHealth()
+                        }
                     }
                 }
                 lastStatus = snap.status
@@ -152,24 +162,65 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun checkServerHealth() {
+        if (_serverActionInProgress.value != null) return
         viewModelScope.launch(Dispatchers.IO) {
+            _serverActionInProgress.value = "Checking..."
             _serverStatus.value = "Checking 127.0.0.1:27042..."
-            val ver = engine.fridaVersion().getOrElse { "JNI error: ${it.message}" }
-            val ping = engine.pingServer()
-            ping.fold(
-                onSuccess = { info ->
-                    _serverHealthy.value = true
-                    _serverStatus.value = "frida-core $ver | $info"
-                    engine.listRunningProcesses().onSuccess { processes ->
-                        _runningPids.value = mapRunningPids(processes)
-                    }
-                },
-                onFailure = { err ->
-                    _serverHealthy.value = false
-                    _serverStatus.value = "frida-core $ver | ${err.message}"
-                    _runningPids.value = emptyMap()
-                },
-            )
+            try {
+                val diagnostics = rootServerManager.diagnose()
+                applyServerDiagnostics(diagnostics)
+            } finally {
+                _serverActionInProgress.value = null
+            }
+        }
+    }
+
+    fun startFridaServer() {
+        if (_serverActionInProgress.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _serverActionInProgress.value = "Starting..."
+            _serverStatus.value = "Starting frida-server on 127.0.0.1:27042..."
+            try {
+                val diagnostics = rootServerManager.startLoopbackServer()
+                applyServerDiagnostics(diagnostics)
+            } finally {
+                _serverActionInProgress.value = null
+            }
+        }
+    }
+
+    fun stopFridaServer() {
+        if (_serverActionInProgress.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _serverActionInProgress.value = "Stopping..."
+            try {
+                val activeStatus = engine.state.value.status
+                if (activeStatus == TraceStatus.CONNECTING || activeStatus == TraceStatus.RUNNING) {
+                    _serverStatus.value = "Stopping active trace before stopping frida-server..."
+                    _frozenSnapshot.value = null
+                    _reportFilter.update { it.copy(paused = false) }
+                    runCatching { engine.stopTrace() }
+                    reloadSavedSessionsLocked()
+                }
+                _serverStatus.value = "Stopping frida-server..."
+                val diagnostics = rootServerManager.stopServer()
+                applyServerDiagnostics(diagnostics)
+            } finally {
+                _serverActionInProgress.value = null
+            }
+        }
+    }
+
+    private fun applyServerDiagnostics(diagnostics: ServerDiagnostics) {
+        _serverDiagnostics.value = diagnostics
+        _serverStatus.value = diagnostics.detail
+        _serverHealthy.value = diagnostics.kind == ServerHealthKind.RUNNING_LOOPBACK
+        if (diagnostics.kind == ServerHealthKind.RUNNING_LOOPBACK) {
+            engine.listRunningProcesses().onSuccess { processes ->
+                _runningPids.value = mapRunningPids(processes)
+            }
+        } else {
+            _runningPids.value = emptyMap()
         }
     }
 
@@ -234,6 +285,8 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _reportFilter.update { it.copy(paused = false, clearedCountMap = emptyMap()) }
         _recentPackages.value = catalogRepository.recordRecent(pkg)
 
+        TraceForegroundService.start(app, pkg)
+
         viewModelScope.launch(Dispatchers.IO) {
             engine.startTrace(
                 packageName = pkg,
@@ -259,7 +312,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     "Stopped session ${report.sessionId}: ${report.events.size} unique events, ${report.detections.size} detections$savedSuffix"
                 )
             }
-            _savedSessions.value = engine.listSavedSessions()
+            reloadSavedSessionsLocked()
         }
     }
 
@@ -305,8 +358,31 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     fun refreshSavedSessions() {
         viewModelScope.launch(Dispatchers.IO) {
-            _savedSessions.value = runCatching { engine.listSavedSessions() }.getOrDefault(emptyList())
+            reloadSavedSessionsLocked()
         }
+    }
+
+    fun deleteSavedSession(sessionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = runCatching { engine.deleteSavedSession(sessionId) }.getOrDefault(false)
+            if (deleted && _viewingSavedSession.value?.sessionId == sessionId) {
+                _viewingSavedSession.value = null
+            }
+            reloadSavedSessionsLocked()
+        }
+    }
+
+    fun clearSavedSessions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { engine.clearSavedSessions() }
+            _viewingSavedSession.value = null
+            reloadSavedSessionsLocked()
+        }
+    }
+
+    private fun reloadSavedSessionsLocked() {
+        _savedSessions.value = runCatching { engine.listSavedSessions() }.getOrDefault(emptyList())
+        _sessionStorageStats.value = runCatching { engine.sessionStorageStats() }.getOrNull()
     }
 
     fun openSavedSession(sessionId: String) {
@@ -357,11 +433,8 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
-        // Offload blocking native teardown off Android's main thread to avoid ANRs.
-        Thread({ runCatching { engine.stopTrace() } }, "fridascope-vm-cleanup").apply {
-            isDaemon = true
-            start()
-        }
+        // Intentionally do NOT stop an active trace here: the singleton TraceEngine is
+        // application-scoped and kept alive across backgrounding/recreation by TraceForegroundService.
         super.onCleared()
     }
 

@@ -367,9 +367,13 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativePingServer(
     (void)thiz;
     pthread_once(&g_frida_init_once, init_frida_once);
 
+    if (j_address == NULL) {
+        throw_runtime_exception(env, "Remote address must not be null");
+        return NULL;
+    }
     const char *address = (*env)->GetStringUTFChars(env, j_address, NULL);
     if (address == NULL) {
-        throw_runtime_exception(env, "Remote address must not be null");
+        throw_runtime_exception(env, "Failed to read remote address string");
         return NULL;
     }
 
@@ -395,6 +399,9 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativePingServer(
             error != NULL ? error->message : "unknown error"
         );
         g_clear_error(&error);
+        if (device != NULL) {
+            g_object_unref(device);
+        }
         frida_device_manager_close_sync(manager, NULL, &error);
         g_clear_error(&error);
         frida_unref(manager);
@@ -404,16 +411,19 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativePingServer(
     }
 
     FridaProcessList *procs = frida_device_enumerate_processes_sync(device, NULL, NULL, &error);
-    if (error != NULL) {
+    if (error != NULL || procs == NULL) {
         char buf[512];
         snprintf(
             buf,
             sizeof(buf),
             "Connected to %s but failed to query processes: %s",
             address,
-            error->message
+            error != NULL ? error->message : "unknown error"
         );
         g_clear_error(&error);
+        if (procs != NULL) {
+            frida_unref(procs);
+        }
         g_object_unref(device);
         frida_device_manager_remove_remote_device_sync(manager, address, NULL, &error);
         g_clear_error(&error);
@@ -521,6 +531,9 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeEnumerateRunningProcesses
             error != NULL ? error->message : "unknown error"
         );
         g_clear_error(&error);
+        if (device != NULL) {
+            g_object_unref(device);
+        }
         frida_device_manager_close_sync(manager, NULL, &error);
         g_clear_error(&error);
         frida_unref(manager);
@@ -540,6 +553,9 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeEnumerateRunningProcesses
             error != NULL ? error->message : "unknown error"
         );
         g_clear_error(&error);
+        if (procs != NULL) {
+            frida_unref(procs);
+        }
         g_object_unref(device);
         frida_device_manager_remove_remote_device_sync(manager, address, NULL, &error);
         g_clear_error(&error);
@@ -630,15 +646,20 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
     (void)thiz;
     pthread_once(&g_frida_init_once, init_frida_once);
 
+    if (j_address == NULL || j_package_name == NULL || j_script_source == NULL || j_callback == NULL) {
+        throw_runtime_exception(env, "Invalid null argument to nativeStartSession");
+        return 0;
+    }
+
     const char *address = (*env)->GetStringUTFChars(env, j_address, NULL);
     const char *package_name = (*env)->GetStringUTFChars(env, j_package_name, NULL);
     const char *script_source = (*env)->GetStringUTFChars(env, j_script_source, NULL);
 
-    if (address == NULL || package_name == NULL || script_source == NULL || j_callback == NULL) {
+    if (address == NULL || package_name == NULL || script_source == NULL) {
         if (address) (*env)->ReleaseStringUTFChars(env, j_address, address);
         if (package_name) (*env)->ReleaseStringUTFChars(env, j_package_name, package_name);
         if (script_source) (*env)->ReleaseStringUTFChars(env, j_script_source, script_source);
-        throw_runtime_exception(env, "Invalid null argument to nativeStartSession");
+        throw_runtime_exception(env, "Failed to read string arguments to nativeStartSession");
         return 0;
     }
 
@@ -665,12 +686,12 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
     );
     (*env)->DeleteLocalRef(env, cb_cls);
 
-    if (handle->callback_ref == NULL || handle->on_message_mid == NULL || handle->on_detached_mid == NULL) {
+    if (handle->remote_address == NULL || handle->callback_ref == NULL || handle->on_message_mid == NULL || handle->on_detached_mid == NULL) {
         (*env)->ReleaseStringUTFChars(env, j_address, address);
         (*env)->ReleaseStringUTFChars(env, j_package_name, package_name);
         (*env)->ReleaseStringUTFChars(env, j_script_source, script_source);
         destroy_handle(env, handle, false);
-        throw_runtime_exception(env, "Failed to bind NativeSessionCallback JNI methods");
+        throw_runtime_exception(env, "Failed to initialize NativeSessionHandle or bind JNI callbacks");
         return 0;
     }
 

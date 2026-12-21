@@ -62,6 +62,14 @@ data class SessionMetadata(
 )
 
 @Serializable
+data class SessionStorageStats(
+    val sessionCount: Int,
+    val totalBytes: Long,
+    val maxSessions: Int,
+    val maxTotalBytes: Long,
+)
+
+@Serializable
 data class RunningProcessInfo(
     val pid: Int,
     val name: String,

@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -67,6 +69,8 @@ import com.fridascope.app.AppFilterMode
 import com.fridascope.app.AppSelectorItem
 import com.fridascope.app.FridaScopeViewModel
 import com.fridascope.app.filterInstalledApps
+import com.fridascope.app.root.ServerDiagnostics
+import com.fridascope.app.root.ServerHealthKind
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
 import kotlinx.coroutines.Dispatchers
@@ -88,9 +92,11 @@ fun AppSelectorScreen(
     val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
     val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
     val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
+    val serverDiagnostics by vm.serverDiagnostics.collectAsStateWithLifecycle()
+    val serverActionInProgress by vm.serverActionInProgress.collectAsStateWithLifecycle()
     val serverStatus by vm.serverStatus.collectAsStateWithLifecycle()
-    val serverHealthy by vm.serverHealthy.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
+    val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
 
     var configExpanded by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -197,67 +203,16 @@ fun AppSelectorScreen(
                 }
             }
 
-            // Compact inline frida-server status strip (127.0.0.1:27042)
-            Surface(
-                color = FridaColors.Surface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when (serverHealthy) {
-                                        true -> FridaColors.Primary
-                                        false -> FridaColors.Danger
-                                        null -> FridaColors.Warning
-                                    }
-                                ),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "127.0.0.1:27042 · ${runningPids.size} active PIDs",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = FridaColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = serverStatus,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = FridaColors.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = { vm.checkServerHealth() },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Refresh frida-server health and running PIDs",
-                            tint = FridaColors.Secondary,
-                        )
-                    }
-                }
-            }
+            // Rooted loopback frida-server diagnostics + explicit Start/Stop controls
+            FridaServerDiagnosticsCard(
+                diagnostics = serverDiagnostics,
+                fallbackStatus = serverStatus,
+                actionInProgress = serverActionInProgress,
+                activePidCount = runningPids.size,
+                onRefresh = { vm.checkServerHealth() },
+                onStart = { vm.startFridaServer() },
+                onStop = { vm.stopFridaServer() },
+            )
 
             // Collapsible Attach Mode + 6-category Hook Profiles bar
             Surface(
@@ -520,6 +475,7 @@ fun AppSelectorScreen(
     if (showSessionsSheet) {
         SavedSessionsSheet(
             sessions = savedSessions,
+            storageStats = sessionStorageStats,
             activeViewedSessionId = null,
             onDismiss = { showSessionsSheet = false },
             onRefresh = { vm.refreshSavedSessions() },
@@ -533,7 +489,159 @@ fun AppSelectorScreen(
                 pendingExportSessionId = sessionId
                 exportLauncher.launch(vm.suggestedExportFileName(sessionId))
             },
+            onDeleteSession = { sessionId ->
+                vm.deleteSavedSession(sessionId)
+            },
+            onClearAllSessions = {
+                vm.clearSavedSessions()
+            },
         )
+    }
+}
+
+@Composable
+private fun FridaServerDiagnosticsCard(
+    diagnostics: ServerDiagnostics?,
+    fallbackStatus: String,
+    actionInProgress: String?,
+    activePidCount: Int,
+    onRefresh: () -> Unit,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val isBusy = actionInProgress != null
+    val accentColor = when (diagnostics?.kind) {
+        ServerHealthKind.RUNNING_LOOPBACK -> FridaColors.Primary
+        ServerHealthKind.STOPPED, null -> FridaColors.Warning
+        ServerHealthKind.ROOT_DENIED,
+        ServerHealthKind.BINARY_MISSING,
+        ServerHealthKind.VERSION_MISMATCH,
+        ServerHealthKind.PORT_CONFLICT,
+        ServerHealthKind.NON_LOOPBACK_BINDING,
+        ServerHealthKind.ERROR,
+        -> FridaColors.Danger
+    }
+    val borderColor = when (diagnostics?.kind) {
+        ServerHealthKind.RUNNING_LOOPBACK -> FridaColors.Primary.copy(alpha = 0.4f)
+        ServerHealthKind.STOPPED, null -> FridaColors.SurfaceBorder
+        else -> FridaColors.DangerBorder
+    }
+
+    Surface(
+        color = FridaColors.Surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = FridaColors.Secondary,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(accentColor),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        val headline = actionInProgress ?: diagnostics?.headline ?: "Checking 127.0.0.1:27042..."
+                        val pidSuffix = if (diagnostics?.kind == ServerHealthKind.RUNNING_LOOPBACK) {
+                            " · $activePidCount PIDs"
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "$headline$pidSuffix",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isBusy) FridaColors.Secondary else accentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = diagnostics?.detail ?: fallbackStatus,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FridaColors.TextMuted,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isBusy,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh frida-server health and running PIDs",
+                        tint = if (isBusy) FridaColors.TextMuted else FridaColors.Secondary,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onStart,
+                    enabled = !isBusy && (diagnostics?.canStart == true),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = if (actionInProgress == "Starting...") "Starting..." else "Start Loopback",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onStop,
+                    enabled = !isBusy && (diagnostics?.canStop == true),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = FridaColors.Danger,
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (!isBusy && diagnostics?.canStop == true) {
+                            FridaColors.Danger.copy(alpha = 0.7f)
+                        } else {
+                            FridaColors.SurfaceBorder
+                        },
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = if (actionInProgress == "Stopping...") "Stopping..." else "Stop",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 
