@@ -34,6 +34,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val engine = app.traceEngine
 
     private val catalogRepository = AppCatalogRepository(application)
+    private val appPreferences = AppPreferences(application)
     private val rootServerManager = RootFridaServerManager(
         engine = engine,
         logger = logger,
@@ -79,6 +80,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _selectedProfiles = MutableStateFlow<Set<HookProfile>>(HookProfile.ALL)
     val selectedProfiles: StateFlow<Set<HookProfile>> = _selectedProfiles.asStateFlow()
+
+    private val _avoidRootDetection = MutableStateFlow(appPreferences.isAvoidRootDetectionEnabled())
+    val avoidRootDetection: StateFlow<Boolean> = _avoidRootDetection.asStateFlow()
 
     private val _reportFilter = MutableStateFlow(LiveReportUiFilter())
     val reportFilter: StateFlow<LiveReportUiFilter> = _reportFilter.asStateFlow()
@@ -274,11 +278,20 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _selectedProfiles.value = orderedProfiles(profiles)
     }
 
-    fun startTrace() {
+    fun setAvoidRootDetection(enabled: Boolean) {
+        appPreferences.setAvoidRootDetection(enabled)
+        _avoidRootDetection.value = enabled
+    }
+
+    fun startTrace(avoidRootDetectionOverride: Boolean? = null) {
         val pkg = _selectedPackage.value.trim()
         if (pkg.isEmpty()) return
         val mode = _selectedMode.value
         val profiles = _selectedProfiles.value
+        val avoidRoot = resolveEffectiveAvoidRootDetection(
+            persistedPreference = _avoidRootDetection.value,
+            oneShotOverride = avoidRootDetectionOverride,
+        )
 
         _viewingSavedSession.value = null
         _frozenSnapshot.value = null
@@ -292,6 +305,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                 packageName = pkg,
                 attachMode = mode,
                 profiles = profiles,
+                avoidRootDetection = avoidRoot,
             )
             engine.listRunningProcesses().onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)

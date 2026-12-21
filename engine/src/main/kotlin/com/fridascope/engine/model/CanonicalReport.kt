@@ -45,6 +45,8 @@ data class SessionReport(
     val detections: List<DetectionRecord> = emptyList(),
     @SerialName("dropped_events")
     val droppedEvents: Int = 0,
+    @SerialName("avoid_root_detection")
+    val avoidRootDetection: Boolean = false,
 )
 
 @Serializable
@@ -58,6 +60,7 @@ data class SessionMetadata(
     val eventCount: Int = 0,
     val detectionCount: Int = 0,
     val droppedEvents: Int = 0,
+    val avoidRootDetection: Boolean = false,
     val filePath: String = "",
 )
 
@@ -138,6 +141,7 @@ data class EngineSnapshot(
     val pid: Int? = null,
     val attachMode: AttachMode = AttachMode.SPAWN,
     val profiles: Set<HookProfile> = HookProfile.ALL,
+    val avoidRootDetection: Boolean = false,
     val events: List<TraceEvent> = emptyList(),
     val summary: SessionSummary = SessionSummary(),
     val detections: List<DetectionRecord> = emptyList(),

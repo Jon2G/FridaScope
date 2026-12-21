@@ -110,8 +110,14 @@ def create_mcp_server(
         device: str | None = None,
         mode: Literal["spawn", "attach"] = "spawn",
         profiles: list[str] | None = None,
+        avoid_root_detection: bool = False,
     ) -> dict[str, Any]:
-        """Start a runtime trace session for an authorized Android package over loopback Frida."""
+        """Start a runtime trace session for an authorized Android package over loopback Frida.
+
+        Set avoid_root_detection=True to explicitly opt in to userspace root-detection
+        avoidance hooks (Play Integrity and kernel-level checks are out of scope;
+        observed detections[] remain recorded verbatim).
+        """
         pkg = package.strip()
         if not pkg:
             raise ValueError("Parameter 'package' must not be blank")
@@ -119,17 +125,20 @@ def create_mcp_server(
             raise ValueError(f"Invalid mode {mode!r}: expected 'spawn' or 'attach'")
 
         resolved_profiles = _normalize_profiles(profiles)
+        avoid_root = bool(avoid_root_detection)
         result = client.start_trace(
             package=pkg,
             device=device,
             mode=mode,
             profiles=resolved_profiles,
+            avoid_root_detection=avoid_root,
         )
         return {
             "session_id": result["session_id"],
             "pid": result.get("pid"),
             "status": result.get("status", "RUNNING"),
             "profiles": resolved_profiles,
+            "avoid_root_detection": bool(result.get("avoid_root_detection", avoid_root)),
         }
 
     @mcp.tool()

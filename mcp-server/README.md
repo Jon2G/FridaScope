@@ -4,7 +4,7 @@ Thin Python MCP server (FastMCP) exposing 8 policy-safe Android runtime tracing 
 
 - **Zero duplicated engine logic:** All Frida hooks, event aggregation, atomic session persistence, and mandatory secret redaction run inside `:engine`.
 - **Loopback-only by construction:** Rejects non-loopback `--control-url` and `--host` values (`0.0.0.0`, LAN IPs, external hosts).
-- **Policy-safe tool schemas:** Exposes no parameter to disable redaction, repackage APKs, or bypass root/Frida/pinning detection.
+- **Policy-safe tool schemas:** Exposes no parameter to disable redaction, repackage APKs, or alter TLS certificate pinning. Optional `avoid_root_detection=True` on `start_trace` is strictly explicit opt-in, recorded transparently in the canonical JSON & Markdown report, and preserves verbatim `detections[]` (Play Integrity and kernel-level checks remain out of scope).
 
 ## Exposed MCP Tools (8)
 
@@ -13,7 +13,7 @@ Thin Python MCP server (FastMCP) exposing 8 policy-safe Android runtime tracing 
 | `list_devices()` | List connected ADB devices (or `local` in direct-loopback mode) |
 | `list_apps(device?, filter="all", running_only=false)` | List installed apps with running PID metadata |
 | `list_api_profiles()` | List all 6 hook profiles (`network`, `file`, `crypto`, `ipc`, `location`, `lifecycle`) |
-| `start_trace(package, device?, mode="spawn", profiles?)` | Start tracing an authorized target package over loopback Frida |
+| `start_trace(package, device?, mode="spawn", profiles?, avoid_root_detection=false)` | Start tracing an authorized target package over loopback Frida (optional explicit userspace root-detection avoidance; Play Integrity & kernel-level checks out of scope; `detections[]` preserved verbatim) |
 | `stop_trace(session_id)` | Cleanly detach hooks, finalize report, and return redacted summary |
 | `get_live_events(session_id, cursor=0, limit=100)` | Deterministic cursor-paginated live redacted events (`limit` clamped `1..500`) |
 | `get_report(session_id, format="json"\|"markdown", max_events?)` | Exact canonical redacted engine JSON or Markdown rendered strictly from it |

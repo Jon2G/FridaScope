@@ -15,6 +15,9 @@ import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -94,9 +97,136 @@ class TraceEngineTest {
             noiseFilter = true,
         )
         assertEquals(
-            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\",\"crypto\"],\"noiseFilter\":true};\n",
+            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\",\"crypto\"],\"noiseFilter\":true,\"avoidRootDetection\":false};\n",
             preamble,
         )
+
+        val preambleAvoidOn = HookAssetLoader.buildConfigPreamble(
+            profiles = setOf(HookProfile.NETWORK),
+            noiseFilter = true,
+            avoidRootDetection = true,
+        )
+        assertEquals(
+            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\"],\"noiseFilter\":true,\"avoidRootDetection\":true};\n",
+            preambleAvoidOn,
+        )
+    }
+
+    @Test
+    fun avoidRootDetectionFlowsThroughScriptLoaderSnapshotReportAndPreservesRedaction() {
+        val fake = FakeTransport()
+        val optionsCalls = mutableListOf<Pair<Set<HookProfile>, Boolean>>()
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoaderWithOptions = { profiles, avoid ->
+                optionsCalls.add(profiles to avoid)
+                HookAssetLoader.buildConfigPreamble(profiles, avoidRootDetection = avoid) + "// stub"
+            },
+        )
+
+        // Default is false
+        assertTrue(engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.BASIC).isSuccess)
+        assertFalse(engine.state.value.avoidRootDetection)
+        assertEquals(listOf(HookProfile.BASIC to false), optionsCalls)
+        assertTrue(fake.lastScriptSource.orEmpty().contains(""""avoidRootDetection":false"""))
+        val offReport = assertNotNull(engine.stopTrace())
+        assertFalse(offReport.avoidRootDetection)
+        assertFalse(engine.state.value.avoidRootDetection)
+        val offJsonObj = Json.parseToJsonElement(assertNotNull(engine.exportReportJson())).jsonObject
+        assertFalse(offJsonObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
+
+        // Explicit avoidRootDetection = true via set-profile overload, verifying redaction stays mandatory
+        assertTrue(
+            engine.startTrace(
+                packageName = "com.fridascope.fixture",
+                attachMode = AttachMode.SPAWN,
+                profiles = setOf(HookProfile.NETWORK, HookProfile.CRYPTO),
+                avoidRootDetection = true,
+            ).isSuccess
+        )
+        assertTrue(engine.state.value.avoidRootDetection)
+        assertEquals(setOf(HookProfile.NETWORK, HookProfile.CRYPTO) to true, optionsCalls.last())
+        assertTrue(fake.lastScriptSource.orEmpty().contains(""""avoidRootDetection":true"""))
+
+        val cb = assertNotNull(fake.lastCallback)
+        cb.onScriptMessage(
+            """
+            {
+              "type": "send",
+              "payload": {
+                "kind": "event",
+                "category": "network",
+                "api": "OkHttp.enqueue",
+                "args": {
+                  "url": "https://api.example.com/v1/protected",
+                  "host": "api.example.com",
+                  "Authorization": "Bearer CANARY_AVOID_ON_AUTH"
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        cb.onScriptMessage(
+            """{"type":"send","payload":{"kind":"detection","detection_kind":"root-probe","signal":"File.exists","detail":"/system/bin/su"}}"""
+        )
+
+        val onReport = assertNotNull(engine.stopTrace())
+        assertTrue(onReport.avoidRootDetection)
+        assertTrue(engine.state.value.avoidRootDetection)
+        assertEquals(1, onReport.detections.size)
+        assertEquals("/system/bin/su", onReport.detections[0].detail)
+        val onExported = assertNotNull(engine.exportReportJson())
+        assertFalse(onExported.contains("CANARY_AVOID_ON_AUTH"))
+        assertTrue(onExported.contains(SecretRedactor.MARKER_AUTHORIZATION))
+        val onJsonObj = Json.parseToJsonElement(onExported).jsonObject
+        assertTrue(onJsonObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
+
+        // Single-profile overload forwards avoidRootDetection = true
+        assertTrue(
+            engine.startTrace(
+                packageName = "com.fridascope.fixture",
+                attachMode = AttachMode.ATTACH,
+                profile = HookProfile.CRYPTO,
+                avoidRootDetection = true,
+            ).isSuccess
+        )
+        assertTrue(engine.state.value.avoidRootDetection)
+        assertEquals(setOf(HookProfile.CRYPTO) to true, optionsCalls.last())
+        val singleReport = assertNotNull(engine.stopTrace())
+        assertTrue(singleReport.avoidRootDetection)
+    }
+
+    @Test
+    fun legacyScriptLoaderTakesPrecedenceOverScriptLoaderWithOptions() {
+        val fake = FakeTransport()
+        var legacyCalled = 0
+        var optionsCalled = 0
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { profiles ->
+                legacyCalled += 1
+                "// legacy:${profiles.size}"
+            },
+            scriptLoaderWithOptions = { _, _ ->
+                optionsCalled += 1
+                "// options"
+            },
+        )
+
+        assertTrue(
+            engine.startTrace(
+                packageName = "com.fridascope.fixture",
+                attachMode = AttachMode.SPAWN,
+                profiles = setOf(HookProfile.NETWORK),
+                avoidRootDetection = true,
+            ).isSuccess
+        )
+        assertEquals(1, legacyCalled)
+        assertEquals(0, optionsCalled)
+        assertEquals("// legacy:1", fake.lastScriptSource)
+        assertTrue(engine.state.value.avoidRootDetection)
+        val report = assertNotNull(engine.stopTrace())
+        assertTrue(report.avoidRootDetection)
     }
 
     @Test

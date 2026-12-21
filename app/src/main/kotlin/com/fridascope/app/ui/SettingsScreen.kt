@@ -1,0 +1,239 @@
+package com.fridascope.app.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fridascope.app.BuildConfig
+import com.fridascope.app.FridaScopeViewModel
+
+@Composable
+fun SettingsScreen(
+    vm: FridaScopeViewModel,
+    onBack: () -> Unit,
+    onOpenAbout: () -> Unit,
+) {
+    val avoidRootDetection by vm.avoidRootDetection.collectAsStateWithLifecycle()
+
+    Scaffold(
+        containerColor = FridaColors.Background,
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Top Bar: Back + Title
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onBack,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                    )
+                    Text("Back", style = MaterialTheme.typography.labelMedium)
+                }
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = FridaColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            // Instrumentation section
+            Text(
+                text = "INSTRUMENTATION",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = FridaColors.Secondary,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
+
+            Surface(
+                color = FridaColors.Surface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Avoid root detection",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = FridaColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (avoidRootDetection) "Enabled (default)" else "Disabled",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (avoidRootDetection) FridaColors.Primary else FridaColors.TextMuted,
+                            )
+                        }
+                        Switch(
+                            checked = avoidRootDetection,
+                            onCheckedChange = { vm.setAvoidRootDetection(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = FridaColors.Background,
+                                checkedTrackColor = FridaColors.Primary,
+                                uncheckedThumbColor = FridaColors.TextMuted,
+                                uncheckedTrackColor = FridaColors.SurfaceElevated,
+                            ),
+                        )
+                    }
+
+                    Text(
+                        text = "Apply anti-detection hooks inside the traced process (hide su/root paths, spoof Build and system properties, filter root-manager packages, mask /proc maps/mounts and Frida artifacts, and intercept shell probes). Applies to new trace sessions; toggling mid-session takes effect on the next session.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FridaColors.TextMuted,
+                    )
+
+                    Surface(
+                        color = FridaColors.SurfaceElevated,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, FridaColors.Warning.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Out of scope notice",
+                                tint = FridaColors.Warning,
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(16.dp),
+                            )
+                            Text(
+                                text = "Out of scope: Play Integrity / hardware key attestation and kernel-level detection (custom kernels, SUSFS) cannot be bypassed from userspace hooks. Apps requiring strong integrity may still refuse to run. Observed probes are still recorded verbatim in Detections.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = FridaColors.TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Application section
+            Text(
+                text = "APPLICATION",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = FridaColors.Secondary,
+                modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+            )
+
+            Surface(
+                color = FridaColors.Surface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenAbout),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "About FridaScope",
+                            tint = FridaColors.Secondary,
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "About ${AboutMetadata.APP_NAME}",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = FridaColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME} · Source & project link",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FridaColors.TextMuted,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open About screen",
+                        tint = FridaColors.TextMuted,
+                    )
+                }
+            }
+        }
+    }
+}

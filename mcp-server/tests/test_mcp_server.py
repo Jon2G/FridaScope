@@ -68,6 +68,7 @@ CANONICAL_TOP_LEVEL_KEYS = {
     "summary",
     "detections",
     "dropped_events",
+    "avoid_root_detection",
 }
 
 
@@ -77,6 +78,7 @@ class FakeControlState:
     def __init__(self) -> None:
         self.active_session_id = "sess_mcp_01"
         self.stopped = False
+        self.avoid_root_detection = False
         self.last_start_payload: dict[str, Any] | None = None
         self.last_apps_query: dict[str, str] | None = None
         self.events: list[dict[str, Any]] = [
@@ -180,6 +182,7 @@ class FakeControlState:
             },
             "detections": list(self.detections),
             "dropped_events": self.dropped_events,
+            "avoid_root_detection": self.avoid_root_detection,
         }
 
 
@@ -264,6 +267,7 @@ class EmbeddedFakeControlServer:
                                     "event_count": 10,
                                     "detection_count": 2,
                                     "dropped_events": 2,
+                                    "avoid_root_detection": state.avoid_root_detection,
                                 }
                             ]
                         },
@@ -310,12 +314,14 @@ class EmbeddedFakeControlServer:
                 if self.path == "/traces/start":
                     state.last_start_payload = body
                     state.stopped = False
+                    state.avoid_root_detection = bool(body.get("avoid_root_detection", False))
                     self._send_json(
                         200,
                         {
                             "session_id": state.active_session_id,
                             "pid": 4242,
                             "status": "RUNNING",
+                            "avoid_root_detection": state.avoid_root_detection,
                         },
                     )
                 elif self.path == "/traces/stop":
@@ -334,6 +340,7 @@ class EmbeddedFakeControlServer:
                             "summary": report["summary"],
                             "detection_count": len(report["detections"]),
                             "dropped_events": report["dropped_events"],
+                            "avoid_root_detection": report["avoid_root_detection"],
                         },
                     )
                 else:
@@ -407,10 +414,12 @@ async def test_all_8_tools_register_with_policy_safe_schemas(fake_control_server
         props = set((schema.get("properties") or {}).keys())
         forbidden_found = props.intersection(FORBIDDEN_POLICY_PARAMS)
         assert not forbidden_found, f"Tool '{tool.name}' exposes forbidden params: {forbidden_found}"
-        # Also scan entire serialized schema text for forbidden policy-bypass flags
+        # Also scan entire serialized schema text and tool description for forbidden policy-bypass flags
         schema_str = json.dumps(schema).lower()
+        desc_str = (tool.description or "").lower()
         for bad in FORBIDDEN_POLICY_PARAMS:
             assert bad not in schema_str, f"Tool '{tool.name}' schema mentions forbidden token '{bad}'"
+            assert bad not in desc_str, f"Tool '{tool.name}' description mentions forbidden token '{bad}'"
 
 
 def test_loopback_only_enforcement_for_control_url_and_http_sse_host(
@@ -549,6 +558,7 @@ async def test_get_report_json_canonical_schema_markdown_and_zero_canary_leaks(
     )
     assert isinstance(md, str)
     assert "# FridaScope Trace Report: `com.fridascope.fixture`" in md
+    assert "| Avoid Root Detection | `false` |" in md
     assert "## Summary by Category" in md
     assert "## Contacted Hosts" in md
     assert "`api.fixture.test`" in md
@@ -569,6 +579,51 @@ async def test_get_report_json_canonical_schema_markdown_and_zero_canary_leaks(
 
     # Direct renderer parity check
     assert md == render_report_markdown(report_json, max_events=4)
+
+
+async def test_start_trace_forwards_avoid_root_detection_and_renders_in_report(
+    fake_control_server: EmbeddedFakeControlServer,
+) -> None:
+    client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    mcp = create_mcp_server(client)
+
+    # Default omits avoid_root_detection -> False forwarded to LocalControlServer
+    started_default = _extract_tool_json_or_text(
+        await mcp.call_tool(
+            "start_trace",
+            {"package": "com.fridascope.fixture", "mode": "spawn"},
+        )
+    )
+    assert started_default["avoid_root_detection"] is False
+    assert fake_control_server.state.last_start_payload is not None
+    assert fake_control_server.state.last_start_payload["avoid_root_detection"] is False
+
+    # Explicit avoid_root_detection=True -> True forwarded and surfaced in JSON & Markdown reports
+    started_enabled = _extract_tool_json_or_text(
+        await mcp.call_tool(
+            "start_trace",
+            {
+                "package": "com.fridascope.fixture",
+                "mode": "spawn",
+                "avoid_root_detection": True,
+            },
+        )
+    )
+    assert started_enabled["avoid_root_detection"] is True
+    assert fake_control_server.state.last_start_payload["avoid_root_detection"] is True
+
+    report_json = _extract_tool_json_or_text(
+        await mcp.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "json"})
+    )
+    assert set(report_json.keys()) == CANONICAL_TOP_LEVEL_KEYS
+    assert report_json["avoid_root_detection"] is True
+
+    report_md = _extract_tool_json_or_text(
+        await mcp.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "markdown"})
+    )
+    assert "| Avoid Root Detection | `true` |" in report_md
+    assert "## Detections" in report_md
+    assert "`root-probe`" in report_md
 
 
 async def test_stdio_protocol_end_to_end_all_8_tools(fake_control_server: EmbeddedFakeControlServer) -> None:
@@ -620,6 +675,7 @@ async def test_stdio_protocol_end_to_end_all_8_tools(fake_control_server: Embedd
             assert started["pid"] == 4242
             assert started["status"] == "RUNNING"
             assert started["profiles"] == ["network", "crypto"]
+            assert started["avoid_root_detection"] is False
 
             live = _extract_tool_json_or_text(
                 await session.call_tool("get_live_events", {"session_id": "sess_mcp_01", "cursor": 0, "limit": 10})

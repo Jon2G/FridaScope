@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -53,6 +54,11 @@ class MainActivity : Activity() {
             setOnClickListener { runFullFixture() }
         }
 
+        val rootGuardedButton = Button(this).apply {
+            text = "Run Root-Guarded App Check"
+            setOnClickListener { runRootGuardedFlow() }
+        }
+
         val canarySuiteButton = Button(this).apply {
             text = "Run Phase 3 Canary Suite"
             setOnClickListener { runPhase3CanarySuite() }
@@ -88,6 +94,7 @@ class MainActivity : Activity() {
             setPadding(48, 72, 48, 48)
             addView(statusView)
             addView(fullFixtureButton)
+            addView(rootGuardedButton)
             addView(canarySuiteButton)
             addView(burstButton)
             addView(smokeButton)
@@ -112,12 +119,14 @@ class MainActivity : Activity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        val runRootGuarded = intent.getBooleanExtra("run_root_guarded", false)
         val runCanary = intent.getBooleanExtra("run_canary_suite", false)
         val runFull = intent.getBooleanExtra("run_full_fixture", false)
         val burstCount = intent.getIntExtra("burst_count", 0)
         val autoRun = intent.getBooleanExtra("auto_run", false)
 
         when {
+            runRootGuarded -> runRootGuardedFlow()
             runCanary -> runPhase3CanarySuite()
             runFull -> runFullFixture(followedByBurstCount = burstCount.coerceAtLeast(0))
             burstCount > 0 -> runBurstTest(burstCount)
@@ -132,7 +141,9 @@ class MainActivity : Activity() {
                 serverSocket = socket
                 serverPort = socket.localPort
                 runOnUiThreadSafe {
-                    statusView.text = "Loopback echo ready on 127.0.0.1:$serverPort"
+                    if (statusView.text == "FridaScope Fixture Ready") {
+                        statusView.text = "Loopback echo ready on 127.0.0.1:$serverPort"
+                    }
                 }
                 while (!socket.isClosed) {
                     val client = socket.accept()
@@ -335,6 +346,96 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun runRootGuardedFlow() {
+        executor.execute {
+            runOnUiThreadSafe {
+                statusView.text = "Running root-guarded self-check..."
+            }
+
+            val checkResult = RootDetectionSelfCheck.runAllChecks(this@MainActivity)
+            if (checkResult.detected) {
+                val reasonsJoined = checkResult.reasons.joinToString(", ")
+                Log.w(LOG_TAG, "ROOT_GUARD_REFUSED: $reasonsJoined")
+                runOnUiThreadSafe {
+                    statusView.text = "REFUSED: Root/Frida detected ($reasonsJoined)"
+                }
+                return@execute
+            }
+
+            Log.i(LOG_TAG, "ROOT_GUARD_ALLOWED")
+            runOnUiThreadSafe {
+                statusView.text = "ALLOWED: Environment clean — running protected flow"
+            }
+
+            val port = awaitLoopbackPort()
+            val httpOk = if (port != 0) runProtectedHttpFlow(port) else false
+            val fileSummary = runProtectedFileFlow()
+            val cryptoSummary = runProtectedCryptoFlow()
+
+            val summary = buildString {
+                appendLine("ALLOWED: Environment clean — running protected flow")
+                appendLine("http(/api/protected-business-flow): $httpOk (127.0.0.1:$port)")
+                appendLine("file(protected_session.dat): $fileSummary")
+                append("crypto(AES/CBC+SHA-256): $cryptoSummary")
+            }
+
+            runOnUiThreadSafe {
+                statusView.text = summary
+                launchSecondActivityAutoReturn()
+            }
+        }
+    }
+
+    private fun runProtectedHttpFlow(port: Int): Boolean {
+        return try {
+            val url = URL("http://127.0.0.1:$port/api/protected-business-flow")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2000
+                setRequestProperty("Authorization", "Bearer $CANARY_AUTH")
+            }
+            val code = conn.responseCode
+            runCatching { conn.inputStream?.use { it.readBytes() } }
+            conn.disconnect()
+            code == 200
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun runProtectedFileFlow(): String {
+        return try {
+            val sessionFile = File(filesDir, "protected_session.dat")
+            val payload = "fridascope-protected-session-data\n".toByteArray(Charsets.UTF_8)
+            FileOutputStream(sessionFile).use { out ->
+                out.write(payload)
+                out.flush()
+            }
+            val readBytes = FileInputStream(sessionFile).use { input ->
+                input.readBytes().size
+            }
+            val deleted = sessionFile.delete()
+            "wrote=${payload.size}B read=${readBytes}B deleted=$deleted"
+        } catch (e: Exception) {
+            "error=${e.javaClass.simpleName}"
+        }
+    }
+
+    private fun runProtectedCryptoFlow(): String {
+        return try {
+            val keySpec = SecretKeySpec(CANARY_AES_KEY_16.toByteArray(Charsets.UTF_8), "AES")
+            val ivSpec = IvParameterSpec(CANARY_AES_IV_16.toByteArray(Charsets.UTF_8))
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
+            val encrypted = cipher.doFinal("fridascope-protected-business-flow".toByteArray(Charsets.UTF_8))
+            val digest = MessageDigest.getInstance("SHA-256").digest(encrypted)
+            "aes=${encrypted.size}B sha256=${digest.size}B"
+        } catch (e: Exception) {
+            "error=${e.javaClass.simpleName}"
+        }
+    }
+
     private fun runPhase3CanarySuite() {
         executor.execute {
             runOnUiThreadSafe {
@@ -527,6 +628,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val LOG_TAG = "FridaScopeFixture"
         private const val DEFAULT_BURST_COUNT = 2000
         private const val CANARY_AUTH = "CANARY_AUTH_991"
         private const val CANARY_COOKIE = "CANARY_COOKIE_992"

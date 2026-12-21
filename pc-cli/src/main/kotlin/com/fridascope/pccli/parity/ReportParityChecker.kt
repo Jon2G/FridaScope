@@ -37,7 +37,11 @@ object ReportParityChecker {
         ignoreUnknownKeys = false
     }
 
-    private val expectedTopLevelKeys = setOf(
+    private val lenientJson = Json {
+        ignoreUnknownKeys = true
+    }
+
+    private val requiredTopLevelKeys = setOf(
         "session_id",
         "package",
         "started_at",
@@ -49,6 +53,8 @@ object ReportParityChecker {
         "detections",
         "dropped_events",
     )
+
+    private val canonicalTopLevelKeys = requiredTopLevelKeys + "avoid_root_detection"
 
     private val expectedSummaryKeys = setOf("by_category", "hosts")
 
@@ -95,14 +101,21 @@ object ReportParityChecker {
         val standaloneRoot = json.parseToJsonElement(standaloneJson).jsonObject
         val pcRoot = json.parseToJsonElement(pcJson).jsonObject
 
-        if (standaloneRoot.keys != pcRoot.keys) {
-            differences.add("Top-level JSON keys differ: standalone=${standaloneRoot.keys.sorted()} vs pc=${pcRoot.keys.sorted()}")
+        val standaloneMissing = requiredTopLevelKeys - standaloneRoot.keys
+        if (standaloneMissing.isNotEmpty()) {
+            differences.add("Standalone JSON missing required canonical keys: ${standaloneMissing.sorted()}")
         }
-        if (standaloneRoot.keys != expectedTopLevelKeys) {
-            differences.add("Standalone JSON keys do not match canonical schema: ${standaloneRoot.keys.sorted()}")
+        val pcMissing = requiredTopLevelKeys - pcRoot.keys
+        if (pcMissing.isNotEmpty()) {
+            differences.add("PC JSON missing required canonical keys: ${pcMissing.sorted()}")
         }
-        if (pcRoot.keys != expectedTopLevelKeys) {
-            differences.add("PC JSON keys do not match canonical schema: ${pcRoot.keys.sorted()}")
+        val standaloneUnknown = standaloneRoot.keys - canonicalTopLevelKeys
+        if (standaloneUnknown.isNotEmpty()) {
+            differences.add("Standalone JSON has unknown top-level keys outside canonical schema: ${standaloneUnknown.sorted()}")
+        }
+        val pcUnknown = pcRoot.keys - canonicalTopLevelKeys
+        if (pcUnknown.isNotEmpty()) {
+            differences.add("PC JSON has unknown top-level keys outside canonical schema: ${pcUnknown.sorted()}")
         }
 
         val standaloneSummaryKeys = standaloneRoot["summary"]?.jsonObject?.keys ?: emptySet()
@@ -111,14 +124,19 @@ object ReportParityChecker {
             differences.add("Summary JSON keys differ from canonical schema: standalone=$standaloneSummaryKeys vs pc=$pcSummaryKeys")
         }
 
-        val standalone = json.decodeFromString<SessionReport>(standaloneJson)
-        val pc = json.decodeFromString<SessionReport>(pcJson)
+        val standalone = lenientJson.decodeFromString<SessionReport>(standaloneJson)
+        val pc = lenientJson.decodeFromString<SessionReport>(pcJson)
 
         if (standalone.packageName != pc.packageName) {
             differences.add("package differs: standalone='${standalone.packageName}' vs pc='${pc.packageName}'")
         }
         if (standalone.profiles != pc.profiles) {
             differences.add("profiles differ: standalone=${standalone.profiles} vs pc=${pc.profiles}")
+        }
+        if (standalone.avoidRootDetection != pc.avoidRootDetection) {
+            differences.add(
+                "avoid_root_detection differs: standalone=${standalone.avoidRootDetection} vs pc=${pc.avoidRootDetection}"
+            )
         }
 
         compareEvents(standalone.events, pc.events, options, differences)

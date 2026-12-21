@@ -38,6 +38,8 @@ def render_report_markdown(
     hosts = summary.get("hosts") or []
     detections = report.get("detections") or []
     dropped_events = int(report.get("dropped_events", 0) or 0)
+    avoid_root_detection = bool(report.get("avoid_root_detection", False))
+    avoid_root_text = "true" if avoid_root_detection else "false"
 
     total_event_count = sum(int(ev.get("count", 1) or 1) for ev in events if isinstance(ev, Mapping))
 
@@ -54,6 +56,7 @@ def render_report_markdown(
         f"| Started At | `{_escape_cell(started_at)}` |",
         f"| Stopped At | `{_escape_cell(stopped_at)}` |",
         f"| Profiles | {', '.join(f'`{_escape_cell(p)}`' for p in profiles) if profiles else '_none_'} |",
+        f"| Avoid Root Detection | `{avoid_root_text}` |",
         f"| Events | {total_event_count} total ({len(events)} unique aggregated rows) |",
         f"| Detections | {len(detections)} |",
         f"| Dropped Events | {dropped_events} |",

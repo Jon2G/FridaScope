@@ -187,6 +187,7 @@ class SessionStore(
                 eventCount = report.events.sumOf { it.count },
                 detectionCount = report.detections.size,
                 droppedEvents = report.droppedEvents,
+                avoidRootDetection = report.avoidRootDetection,
                 filePath = file.absolutePath,
             )
         }.sortedWith(

@@ -6,23 +6,27 @@ import {
   emitWarning,
   findNativeExport,
   isDisposed,
+  isInternalFsBypass,
   safeReadUtf8,
   safeStr,
 } from "../common/runtime";
 
 const MAX_PATH_READ_BYTES = 512;
 
-export function installFileNativeHooks(noiseFilter: boolean): void {
-  const allowFileEvent = createRateLimiter(120);
-  const activeThreads = new Set<number>();
+export type FileOpenObserver = (
+  apiName: "libc.open" | "libc.openat",
+  filePath: string,
+  flags: number
+) => void;
 
-  const handleOpenCall = (
+export function createFileOpenObserver(noiseFilter: boolean): FileOpenObserver {
+  const allowFileEvent = createRateLimiter(120);
+
+  return (
     apiName: "libc.open" | "libc.openat",
-    pathPtr: NativePointer,
+    filePath: string,
     flags: number
   ): void => {
-    if (pathPtr.isNull()) return;
-    const filePath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
     if (!filePath) return;
 
     // Always evaluate read-only root/Frida probes FIRST, even for paths excluded by noiseFilter
@@ -43,32 +47,52 @@ export function installFileNativeHooks(noiseFilter: boolean): void {
       flags: `0x${(flags >>> 0).toString(16)}`,
     });
   };
+}
+
+export function installFileNativeHooks(noiseFilter: boolean): void {
+  const activeThreads = new Set<number>();
+  const handleOpenPath = createFileOpenObserver(noiseFilter);
+
+  const attachObserver = (
+    ptrTarget: NativePointer,
+    apiName: "libc.open" | "libc.openat",
+    pathIdx: number,
+    flagsIdx: number
+  ): void => {
+    Interceptor.attach(ptrTarget, {
+      onEnter(args) {
+        if (isDisposed()) return;
+        const tid = this.threadId;
+        if (isInternalFsBypass(tid) || activeThreads.has(tid)) {
+          this._nested = true;
+          return;
+        }
+        activeThreads.add(tid);
+        this._nested = false;
+        try {
+          const pathPtr = args[pathIdx];
+          if (!pathPtr.isNull()) {
+            const filePath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
+            if (filePath) {
+              handleOpenPath(apiName, filePath, args[flagsIdx].toInt32());
+            }
+          }
+        } catch {
+          // Observe-only.
+        }
+      },
+      onLeave() {
+        if (!this._nested) {
+          activeThreads.delete(this.threadId);
+        }
+      },
+    });
+  };
 
   const openPtr = findNativeExport(["libc.so"], "open");
   if (openPtr !== null) {
     try {
-      Interceptor.attach(openPtr, {
-        onEnter(args) {
-          if (isDisposed()) return;
-          const tid = this.threadId;
-          if (activeThreads.has(tid)) {
-            this._nested = true;
-            return;
-          }
-          activeThreads.add(tid);
-          this._nested = false;
-          try {
-            handleOpenCall("libc.open", args[0], args[1].toInt32());
-          } catch {
-            // Observe-only.
-          }
-        },
-        onLeave() {
-          if (!this._nested) {
-            activeThreads.delete(this.threadId);
-          }
-        },
-      });
+      attachObserver(openPtr, "libc.open", 0, 1);
     } catch (err) {
       emitWarning(`Failed to attach libc.open: ${safeStr(err, 180)}`);
     }
@@ -79,28 +103,7 @@ export function installFileNativeHooks(noiseFilter: boolean): void {
   const openatPtr = findNativeExport(["libc.so"], "openat");
   if (openatPtr !== null) {
     try {
-      Interceptor.attach(openatPtr, {
-        onEnter(args) {
-          if (isDisposed()) return;
-          const tid = this.threadId;
-          if (activeThreads.has(tid)) {
-            this._nested = true;
-            return;
-          }
-          activeThreads.add(tid);
-          this._nested = false;
-          try {
-            handleOpenCall("libc.openat", args[1], args[2].toInt32());
-          } catch {
-            // Observe-only.
-          }
-        },
-        onLeave() {
-          if (!this._nested) {
-            activeThreads.delete(this.threadId);
-          }
-        },
-      });
+      attachObserver(openatPtr, "libc.openat", 1, 2);
     } catch (err) {
       emitWarning(`Failed to attach libc.openat: ${safeStr(err, 180)}`);
     }

@@ -1,5 +1,10 @@
 import Java from "frida-java-bridge";
 import {
+  installRootAvoidanceJavaHooks,
+  installRootAvoidanceNativeHooks,
+  setProcMaskingArmed,
+} from "./avoidance";
+import {
   disposeAll,
   emitEvent,
   emitWarning,
@@ -12,7 +17,7 @@ import {
   installDetectionJavaHooks,
   installDetectionNativeHooks,
 } from "./profiles/detections";
-import { installFileNativeHooks } from "./profiles/file";
+import { createFileOpenObserver, installFileNativeHooks } from "./profiles/file";
 import { installIpcJavaHooks } from "./profiles/ipc";
 import { installLifecycleJavaHooks } from "./profiles/lifecycle";
 import { installLocationJavaHooks } from "./profiles/location";
@@ -33,16 +38,26 @@ if (config.detections) {
 if (selected.has("network")) {
   installNetworkNativeHooks();
 }
-if (selected.has("file")) {
+if (selected.has("file") && !config.avoidRootDetection) {
   installFileNativeHooks(config.noiseFilter);
 }
 if (selected.has("crypto")) {
   installCryptoNativeHooks();
 }
+if (config.avoidRootDetection) {
+  // Defer /proc fd substitution until frida-java-bridge finishes its initial /proc/self/maps bootstrap scan.
+  setProcMaskingArmed(!Java.available);
+  installRootAvoidanceNativeHooks({
+    fileOpenObserver: selected.has("file")
+      ? createFileOpenObserver(config.noiseFilter)
+      : undefined,
+  });
+}
 
 const readyArgs = {
   profiles: config.profiles.join(",") || "none",
   noise_filter: String(config.noiseFilter),
+  avoid_root_detection: String(config.avoidRootDetection),
   runtime: Java.available ? "frida-java-bridge" : "native-only",
 };
 
@@ -55,7 +70,7 @@ if (Java.available) {
 
   Java.perform(() => {
     if (config.detections) {
-      installDetectionJavaHooks();
+      installDetectionJavaHooks({ skipFileExists: config.avoidRootDetection });
     }
     if (selected.has("lifecycle")) {
       installLifecycleJavaHooks();
@@ -71,6 +86,10 @@ if (Java.available) {
     }
     if (selected.has("location")) {
       installLocationJavaHooks();
+    }
+    if (config.avoidRootDetection) {
+      installRootAvoidanceJavaHooks();
+      setProcMaskingArmed(true);
     }
     emitEvent("lifecycle", "FridaScope.ready", readyArgs);
   });

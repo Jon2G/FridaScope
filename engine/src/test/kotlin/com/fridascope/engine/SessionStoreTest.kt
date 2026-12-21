@@ -13,7 +13,9 @@ import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
@@ -91,6 +93,7 @@ class SessionStoreTest {
                 )
             ),
             droppedEvents = 4,
+            avoidRootDetection = true,
         )
 
         val savedFile = store.saveAtomic(report)
@@ -118,8 +121,10 @@ class SessionStoreTest {
             "summary",
             "detections",
             "dropped_events",
+            "avoid_root_detection",
         )
         assertEquals(expectedKeys, jsonObj.keys)
+        assertTrue(jsonObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
 
         val loaded = assertNotNull(store.loadSession("session_abc-123"))
         assertEquals("session_abc-123", loaded.sessionId)
@@ -129,8 +134,77 @@ class SessionStoreTest {
         assertEquals("standalone", loaded.mode)
         assertEquals(listOf("network", "crypto"), loaded.profiles)
         assertEquals(4, loaded.droppedEvents)
+        assertTrue(loaded.avoidRootDetection)
         assertEquals(1, loaded.detections.size)
         assertEquals(SecretRedactor.MARKER_CRYPTO_KEY, loaded.events[0].args["raw_key"])
+    }
+
+    @Test
+    fun deserializesLegacyTenKeyV010ReportWithAvoidRootDetectionDefaultingFalse() = withTempDir { dir ->
+        val store = SessionStore(dir)
+        val legacyJson = """
+            {
+              "session_id": "legacy_v010_sess",
+              "package": "com.example.legacy",
+              "started_at": "2026-12-20T12:00:00Z",
+              "stopped_at": "2026-12-20T12:05:00Z",
+              "mode": "standalone",
+              "profiles": ["network", "lifecycle"],
+              "events": [
+                {
+                  "t": 0.42,
+                  "category": "lifecycle",
+                  "api": "Activity.onResume",
+                  "args": {"activity": "MainActivity"},
+                  "count": 1
+                }
+              ],
+              "summary": {
+                "by_category": {"lifecycle": 1},
+                "hosts": []
+              },
+              "detections": [
+                {
+                  "t": 0.5,
+                  "kind": "root-probe",
+                  "signal": "File.exists",
+                  "detail": "/system/bin/su"
+                }
+              ],
+              "dropped_events": 2
+            }
+        """.trimIndent()
+        File(dir, "legacy_v010_sess.json").writeText(legacyJson, Charsets.UTF_8)
+
+        val rawLegacyObj = Json.parseToJsonElement(legacyJson).jsonObject
+        assertEquals(10, rawLegacyObj.keys.size)
+        assertFalse("avoid_root_detection" in rawLegacyObj.keys)
+
+        val loaded = assertNotNull(store.loadSession("legacy_v010_sess"))
+        assertEquals("legacy_v010_sess", loaded.sessionId)
+        assertEquals("com.example.legacy", loaded.packageName)
+        assertEquals("2026-12-20T12:00:00Z", loaded.startedAt)
+        assertEquals("2026-12-20T12:05:00Z", loaded.stoppedAt)
+        assertEquals(listOf("network", "lifecycle"), loaded.profiles)
+        assertEquals(1, loaded.events.size)
+        assertEquals(1, loaded.detections.size)
+        assertEquals(2, loaded.droppedEvents)
+        assertFalse(loaded.avoidRootDetection)
+
+        val listed = store.listSessions()
+        assertEquals(1, listed.size)
+        assertEquals("legacy_v010_sess", listed[0].sessionId)
+        assertFalse(listed[0].avoidRootDetection)
+
+        val engine = TraceEngine(
+            transport = FakeTransport(),
+            scriptLoader = { "// stub" },
+            sessionStore = store,
+        )
+        val reExported = assertNotNull(engine.exportSessionJson("legacy_v010_sess"))
+        val reExportedObj = Json.parseToJsonElement(reExported).jsonObject
+        assertEquals(11, reExportedObj.keys.size)
+        assertFalse(reExportedObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
     }
 
     @Test
@@ -155,6 +229,7 @@ class SessionStoreTest {
                 events = listOf(TraceEvent(t = 0.1, category = "ipc", api = "startActivity", count = 4)),
                 detections = listOf(DetectionRecord(t = 0.2, kind = "frida-probe", signal = "maps")),
                 droppedEvents = 7,
+                avoidRootDetection = true,
             )
         )
         store.saveAtomic(
@@ -178,6 +253,9 @@ class SessionStoreTest {
         assertEquals(4, newestMeta.eventCount)
         assertEquals(1, newestMeta.detectionCount)
         assertEquals(7, newestMeta.droppedEvents)
+        assertTrue(newestMeta.avoidRootDetection)
+        assertFalse(listed[1].avoidRootDetection)
+        assertFalse(listed[2].avoidRootDetection)
         assertTrue(File(newestMeta.filePath).exists())
 
         assertNull(store.loadSession("does_not_exist"))
@@ -422,9 +500,11 @@ class SessionStoreTest {
                 "summary",
                 "detections",
                 "dropped_events",
+                "avoid_root_detection",
             ),
             parsedObj.keys,
         )
+        assertFalse(parsedObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
         assertEquals(store.sessionFile(sid).readText(Charsets.UTF_8), exported)
         assertNull(engine.exportSessionJson("missing_session_id"))
         assertFailsWith<IllegalArgumentException> {

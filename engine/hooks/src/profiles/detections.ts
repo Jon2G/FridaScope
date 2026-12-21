@@ -26,7 +26,12 @@ function ptraceRequestLabel(req: number): string {
   }
 }
 
-export function installDetectionJavaHooks(): void {
+export function installDetectionJavaHooks(options?: {
+  skipFileExists?: boolean;
+}): void {
+  if (options?.skipFileExists) {
+    return;
+  }
   try {
     const File = Java.use("java.io.File");
     const existsOverload = File.exists.overload();

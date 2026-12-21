@@ -48,7 +48,7 @@ class TraceEngine(
     private val transport: FridaTransport = JniFridaTransport(),
     private val logger: RedactingLogger = RedactingLogger(),
     private val mode: String = "standalone",
-    private val scriptLoader: (Set<HookProfile>) -> String = { HookAssetLoader.loadProfilesScript(it) },
+    private val scriptLoader: ((Set<HookProfile>) -> String)? = null,
     private val clockNanos: () -> Long = System::nanoTime,
     private val nowIsoProvider: () -> String = {
         DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(Instant.now().atOffset(ZoneOffset.UTC))
@@ -56,6 +56,12 @@ class TraceEngine(
     maxUniqueRows: Int = EventAggregator.DEFAULT_MAX_UNIQUE_ROWS,
     private val sessionStore: SessionStore? = null,
     private val checkpointIntervalMs: Long = DEFAULT_CHECKPOINT_INTERVAL_MS,
+    private val scriptLoaderWithOptions: (Set<HookProfile>, Boolean) -> String = { profiles, avoidRootDetection ->
+        HookAssetLoader.loadProfilesScript(
+            profiles = profiles,
+            avoidRootDetection = avoidRootDetection,
+        )
+    },
 ) {
     companion object {
         const val DEFAULT_FRIDA_ADDRESS = "127.0.0.1:27042"
@@ -85,6 +91,7 @@ class TraceEngine(
     private var currentStoppedAt: String? = null
     private var currentAttachMode: AttachMode = AttachMode.SPAWN
     private var currentProfiles: Set<HookProfile> = HookProfile.ALL
+    private var currentAvoidRootDetection: Boolean = false
     private var startedAtNanos: Long = 0L
     private var dirtyVersion: Long = 0L
     private var lastFlushedVersion: Long = -1L
@@ -122,11 +129,13 @@ class TraceEngine(
         attachMode: AttachMode = AttachMode.SPAWN,
         profile: HookProfile,
         address: String = DEFAULT_FRIDA_ADDRESS,
+        avoidRootDetection: Boolean = false,
     ): Result<String> = startTrace(
         packageName = packageName,
         attachMode = attachMode,
         profiles = setOf(profile),
         address = address,
+        avoidRootDetection = avoidRootDetection,
     )
 
     fun startTrace(
@@ -134,6 +143,7 @@ class TraceEngine(
         attachMode: AttachMode = AttachMode.SPAWN,
         profiles: Set<HookProfile> = HookProfile.ALL,
         address: String = DEFAULT_FRIDA_ADDRESS,
+        avoidRootDetection: Boolean = false,
     ): Result<String> {
         val trimmedPkg = packageName.trim()
         if (trimmedPkg.isEmpty()) {
@@ -170,6 +180,7 @@ class TraceEngine(
             currentStoppedAt = null
             currentAttachMode = attachMode
             currentProfiles = effectiveProfiles
+            currentAvoidRootDetection = avoidRootDetection
             startedAtNanos = clockNanos()
             dirtyVersion = 1L
             lastFlushedVersion = 0L
@@ -183,11 +194,13 @@ class TraceEngine(
                 packageName = trimmedPkg,
                 attachMode = attachMode,
                 profiles = effectiveProfiles,
+                avoidRootDetection = avoidRootDetection,
             )
         }
 
         return runCatching {
-            val scriptSource = scriptLoader(effectiveProfiles)
+            val scriptSource = scriptLoader?.invoke(effectiveProfiles)
+                ?: scriptLoaderWithOptions(effectiveProfiles, avoidRootDetection)
             val callback = object : NativeSessionCallback {
                 override fun onScriptMessage(messageJson: String) {
                     handleFridaMessage(sessionId, messageJson)
@@ -213,7 +226,10 @@ class TraceEngine(
                 if (currentSessionId == sessionId && _state.value.status == TraceStatus.CONNECTING) {
                     activeSession = session
                     startCheckpointSchedulerLocked(sessionId)
-                    logger.info(TAG, "Started session $sessionId for $trimmedPkg (pid=${session.pid}, mode=$attachMode)")
+                    logger.info(
+                        TAG,
+                        "Started session $sessionId for $trimmedPkg (pid=${session.pid}, mode=$attachMode, avoidRootDetection=$avoidRootDetection)",
+                    )
                     publishSnapshot(TraceStatus.RUNNING, pid = session.pid, error = null)
                 } else {
                     superseded = true
@@ -612,6 +628,7 @@ class TraceEngine(
             summary = aggregator.summary(),
             detections = detections.snapshot(),
             droppedEvents = aggregator.droppedEvents(),
+            avoidRootDetection = currentAvoidRootDetection,
         )
     }
 
@@ -631,6 +648,7 @@ class TraceEngine(
             pid = pid,
             attachMode = currentAttachMode,
             profiles = currentProfiles,
+            avoidRootDetection = currentAvoidRootDetection,
             events = report?.events ?: emptyList(),
             summary = report?.summary ?: SessionSummary(),
             detections = report?.detections ?: emptyList(),

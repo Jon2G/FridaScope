@@ -122,7 +122,9 @@ test("agent.bundle.js exists, parses cleanly, embeds frida-java-bridge, and remo
   assert.ok(source.includes("__FRIDASCOPE_CONFIG__"));
 });
 
-test("source files strictly obey observe-only and Frida 17 invariants", () => {
+test("source files strictly obey isolation, Frida 17, and zero-TLS-bypass invariants", () => {
+  const srcRoot = path.join(hooksRoot, "src");
+  const avoidanceDir = path.join(srcRoot, "avoidance");
   const srcFiles = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -131,20 +133,26 @@ test("source files strictly obey observe-only and Frida 17 invariants", () => {
       else if (entry.name.endsWith(".ts")) srcFiles.push(full);
     }
   };
-  walk(path.join(hooksRoot, "src"));
-  assert.ok(srcFiles.length >= 9);
+  walk(srcRoot);
+  assert.ok(srcFiles.length >= 16, `expected >= 16 .ts files, got ${srcFiles.length}`);
+
+  const forbiddenTlsTokens = [
+    "TrustManager",
+    "X509TrustManager",
+    "HostnameVerifier",
+    "CertificatePinner",
+    "SSL_CTX_set_custom_verify",
+  ];
 
   for (const file of srcFiles) {
     const content = fs.readFileSync(file, "utf8");
+    const isAvoidanceFile =
+      file === avoidanceDir || file.startsWith(avoidanceDir + path.sep);
+
     assert.equal(
       content.includes("Interceptor.replace"),
       false,
       `${file} must never call Interceptor.replace`
-    );
-    assert.equal(
-      content.includes("retval.replace"),
-      false,
-      `${file} must never mutate native return values`
     );
     assert.equal(
       content.includes("Memory.readUtf8String"),
@@ -156,6 +164,58 @@ test("source files strictly obey observe-only and Frida 17 invariants", () => {
       false,
       `${file} must use NativePointer.readByteArray for Frida 17`
     );
+    assert.equal(
+      content.includes("ptr(-1)"),
+      false,
+      `${file} must never call ptr(-1) (throws TypeError in Frida 17 QuickJS; use ptr(0).not())`
+    );
+
+    for (const token of forbiddenTlsTokens) {
+      assert.equal(
+        content.includes(token),
+        false,
+        `${file} must never contain TLS-pinning bypass token ${token}`
+      );
+    }
+
+    if (!isAvoidanceFile) {
+      assert.equal(
+        content.includes("retval.replace"),
+        false,
+        `non-avoidance file ${file} must never mutate native return values`
+      );
+    }
+  }
+
+  // Ensure Android 17 / API 37 ART array-marshalling crash vectors stay removed from src/avoidance/
+  const fsAvoidanceSrc = fs.readFileSync(
+    path.join(hooksRoot, "src/avoidance/filesystem.ts"),
+    "utf8"
+  );
+  assert.equal(
+    fsAvoidanceSrc.includes("java.nio.file.Files"),
+    false,
+    "avoidance/filesystem.ts must not hook java.nio.file.Files (native libc hooks cover it safely)"
+  );
+  assert.equal(
+    fsAvoidanceSrc.includes("File.list"),
+    false,
+    "avoidance/filesystem.ts must not hook File.list / File.listFiles (array return crashes Android 17 ART)"
+  );
+  for (const file of srcFiles) {
+    if (file === avoidanceDir || file.startsWith(avoidanceDir + path.sep)) {
+      const content = fs.readFileSync(file, "utf8");
+      assert.equal(
+        content.includes("Java.array("),
+        false,
+        `${file} must not call Java.array() (triggers ART FindInstanceField SIGSEGV on Android 17)`
+      );
+      assert.equal(
+        /\.overload\([^)]*\[L/.test(content),
+        false,
+        `${file} must not use Java object-array overload signatures ([L...;) on Android 17 ART`
+      );
+    }
   }
 
   // Ensure Blocker #1: no 512-char pre-truncation in network.ts OkHttp header values or ipc.ts extras
@@ -297,7 +357,7 @@ test("runtime enforces per-window burst control, emits dropped count, and tears 
     },
   });
 
-  // Default config -> all 6 profiles
+  // Default config -> all 6 profiles, avoidRootDetection defaults strictly to false
   const defaultCfg = rt.readAgentConfig();
   assert.deepEqual(Array.from(defaultCfg.profiles), [
     "network",
@@ -308,16 +368,43 @@ test("runtime enforces per-window burst control, emits dropped count, and tears 
     "lifecycle",
   ]);
   assert.equal(defaultCfg.noiseFilter, true);
+  assert.equal(defaultCfg.avoidRootDetection, false);
 
-  // Subset config
+  // Subset config + explicit avoidRootDetection true
   sandbox.__FRIDASCOPE_CONFIG__ = {
     profiles: ["network", "crypto", "nonexistent"],
     noiseFilter: false,
+    avoidRootDetection: true,
   };
   const subsetCfg = rt.readAgentConfig();
   assert.deepEqual(Array.from(subsetCfg.profiles), ["network", "crypto"]);
   assert.equal(subsetCfg.noiseFilter, false);
+  assert.equal(subsetCfg.avoidRootDetection, true);
   assert.deepEqual(Array.from(subsetCfg.unknownProfiles), ["nonexistent"]);
+
+  // Non-boolean truthy value must NOT enable avoidance
+  sandbox.__FRIDASCOPE_CONFIG__ = {
+    profiles: ["file"],
+    avoidRootDetection: "true",
+  };
+  assert.equal(rt.readAgentConfig().avoidRootDetection, false);
+
+  // Ref-counted per-thread internal FS bypass guard
+  assert.equal(rt.isInternalFsBypass(101), false);
+  rt.enterInternalFsBypass(101);
+  assert.equal(rt.isInternalFsBypass(101), true);
+  assert.equal(rt.isInternalFsBypass(202), false);
+  rt.enterInternalFsBypass(101);
+  rt.leaveInternalFsBypass(101);
+  assert.equal(rt.isInternalFsBypass(101), true);
+  rt.leaveInternalFsBypass(101);
+  assert.equal(rt.isInternalFsBypass(101), false);
+  rt.leaveInternalFsBypass(101);
+  assert.equal(rt.isInternalFsBypass(101), false);
+
+  // UTF-8 encode/decode round-trip (ASCII + multi-byte + 4-byte emoji)
+  const utf8Sample = "proc_maps:/data/café/🔥/line\n";
+  assert.equal(rt.decodeUtf8Bytes(rt.encodeUtf8Bytes(utf8Sample)), utf8Sample);
 
   // Burst test: 2,500 events inside a single 100ms window -> cap at 200, drop 2,300
   rt.startRuntime();
@@ -392,4 +479,413 @@ test("runtime enforces per-window burst control, emits dropped count, and tears 
   assert.equal(teardownRestored, true);
   assert.equal(detached, true);
   assert.ok(sent.some((m) => m.kind === "dispose-ack"));
+});
+
+test("avoidance/paths.ts normalizes paths and matches root/frida artifacts with zero false positives", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  // normalizePath
+  assert.equal(paths.normalizePath("/"), "/");
+  assert.equal(paths.normalizePath("///"), "/");
+  assert.equal(paths.normalizePath("/system//bin///su/"), "/system/bin/su");
+  assert.equal(paths.normalizePath("/data/adb/ksu///"), "/data/adb/ksu");
+  assert.equal(paths.normalizePath(""), "");
+
+  // Root binaries & artifacts (including redundant slashes)
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/bin/su")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/xbin/su")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/sbin/su")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system//bin///su/")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/xbin/busybox")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/magisk")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/ksu")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/ksu/bin/ksud")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/ap/bin/apd")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/modules/zygisk")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/sbin/.magisk/busybox")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/framework/XposedBridge.jar")?.kind, "root-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/app/Superuser.apk")?.kind, "root-probe");
+
+  // Frida artifacts
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/local/tmp/frida-server")?.kind, "frida-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/local/tmp/re.frida.server/agent.so")?.kind, "frida-probe");
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/local/tmp/frida-17.32.1")?.kind, "frida-probe");
+
+  // Manager data dirs + selfPkg exemption
+  assert.equal(
+    paths.isHiddenRootOrFridaPath("/data/data/com.topjohnwu.magisk/files")?.kind,
+    "root-probe"
+  );
+  assert.equal(
+    paths.isHiddenRootOrFridaPath("/data/user/0/me.weishu.kernelsu/cache")?.kind,
+    "root-probe"
+  );
+  assert.equal(
+    paths.isHiddenRootOrFridaPath("//data//user//0//cc.madkite.freedom//prefs")?.kind,
+    "root-probe"
+  );
+  assert.equal(
+    paths.isHiddenRootOrFridaPath(
+      "/data/user/0/com.joeykrim.rootcheck/files/state.db",
+      "com.joeykrim.rootcheck"
+    ),
+    null
+  );
+
+  // Zero false positives on normal paths, /proc, /sys, or generic "mu"
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/bin/mu"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/lib64/libsurfaceflinger.so"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/user/0/com.example/files/support.json"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/user/0/com.example/cache/result.txt"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/user/0/com.example/files/su"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/proc/self/maps"), null);
+  assert.equal(paths.isHiddenRootOrFridaPath("/sys/fs/selinux/enforce"), null);
+});
+
+test("avoidance/paths.ts packages, spoofed properties, fingerprint sanitization, and /proc filters", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  // Spoofed properties
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.build.tags"], "release-keys");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.build.type"], "user");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.debuggable"], "0");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.secure"], "1");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.boot.verifiedbootstate"], "green");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.boot.flash.locked"], "1");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.boot.vbmeta.device_state"], "locked");
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.boot.veritymode"], "enforcing");
+
+  // Fingerprint sanitization including :eng/
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/12345:userdebug/test-keys"),
+    "google/kodiak/kodiak:17/BP1A/12345:user/release-keys"
+  );
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/12345:eng/test-keys"),
+    "google/kodiak/kodiak:17/BP1A/12345:user/release-keys"
+  );
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/12345:user/release-keys"),
+    "google/kodiak/kodiak:17/BP1A/12345:user/release-keys"
+  );
+
+  // Package filtering + selfPkg exemption
+  assert.equal(paths.isHiddenRootPackage("com.topjohnwu.magisk"), true);
+  assert.equal(paths.isHiddenRootPackage("me.weishu.kernelsu"), true);
+  assert.equal(paths.isHiddenRootPackage("me.bmax.apatch"), true);
+  assert.equal(paths.isHiddenRootPackage("org.lsposed.manager"), true);
+  assert.equal(paths.isHiddenRootPackage("com.joeykrim.rootcheck"), true);
+  assert.equal(
+    paths.isHiddenRootPackage("com.joeykrim.rootcheck", "com.joeykrim.rootcheck"),
+    false
+  );
+  assert.equal(paths.isHiddenRootPackage("com.fridascope.fixture"), false);
+  assert.equal(paths.isHiddenRootPackage("com.android.settings"), false);
+
+  // Sensitive /proc path classification
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/maps"), "maps");
+  assert.equal(paths.classifySensitiveProcPath("/proc/12345/smaps"), "smaps");
+  assert.equal(paths.classifySensitiveProcPath("//proc//self//maps"), "maps");
+  assert.equal(paths.classifySensitiveProcPath("/proc/mounts"), "mounts");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/mounts"), "mounts");
+  assert.equal(paths.classifySensitiveProcPath("/proc/999/mountinfo"), "mounts");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/status"), "status");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/task/42/status"), "status");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/task/42/comm"), "task_comm");
+  assert.equal(paths.classifySensitiveProcPath("/proc/net/tcp"), "net_tcp");
+  assert.equal(paths.classifySensitiveProcPath("/proc/net/tcp6"), "net_tcp");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/cmdline"), null);
+  assert.equal(paths.classifySensitiveProcPath("/data/user/0/app/maps"), null);
+
+  // /proc content filters
+  const mapsSample = [
+    "7f000000-7f010000 r-xp 00000000 fd:00 123 /system/lib64/libc.so",
+    "7f020000-7f030000 r-xp 00000000 00:01 456 /memfd:frida-agent-64.so (deleted)",
+    "7f040000-7f050000 r-xp 00000000 fd:01 789 /data/local/tmp/re.frida.server/frida-agent-64.so",
+    "7f060000-7f070000 r-xp 00000000 fd:01 999 /data/app/com.example/lib/arm64/libapp.so",
+    "",
+  ].join("\n");
+  const filteredMaps = paths.filterProcContent("maps", mapsSample);
+  assert.ok(filteredMaps.includes("/system/lib64/libc.so"));
+  assert.ok(filteredMaps.includes("libapp.so"));
+  assert.equal(filteredMaps.includes("frida"), false);
+
+  const mountsSample = [
+    "/dev/block/dm-0 / ext4 ro,seclabel 0 0",
+    "KSU /data/adb/modules overlay rw 0 0",
+    "overlay /system overlay ro,lowerdir=/data/adb/ksu 0 0",
+    "tmpfs /data/local/tmp tmpfs rw 0 0",
+    "",
+  ].join("\n");
+  const filteredMounts = paths.filterProcContent("mounts", mountsSample);
+  assert.ok(filteredMounts.includes("/dev/block/dm-0"));
+  assert.ok(filteredMounts.includes("/data/local/tmp"));
+  assert.equal(filteredMounts.includes("/data/adb"), false);
+  assert.equal(filteredMounts.includes("overlay /system"), false);
+
+  const statusSample = "Name:\tgum-js-loop\nState:\tS (sleeping)\nTracerPid:\t4321\nUid:\t10250\n";
+  const filteredStatus = paths.filterProcContent("status", statusSample);
+  assert.ok(filteredStatus.includes("Name:\tBinder:0_0"));
+  assert.ok(filteredStatus.includes("TracerPid:\t0"));
+  assert.equal(filteredStatus.includes("gum-js-loop"), false);
+  assert.equal(filteredStatus.includes("4321"), false);
+
+  assert.equal(paths.filterProcContent("task_comm", "gum-js-loop\n"), "Binder:0_0\n");
+  assert.equal(paths.filterProcContent("task_comm", "gmain\n"), "Binder:0_0\n");
+  assert.equal(paths.filterProcContent("task_comm", "pool-frida\n"), "Binder:0_0\n");
+  assert.equal(paths.filterProcContent("task_comm", "RenderThread\n"), "RenderThread\n");
+
+  const tcpSample = [
+    "  sl  local_address rem_address st",
+    "   0: 0100007F:69A2 00000000:0000 0A",
+    "   1: 0100007F:69a3 00000000:0000 0A",
+    "   2: 0100007F:1F90 00000000:0000 0A",
+    "",
+  ].join("\n");
+  const filteredTcp = paths.filterProcContent("net_tcp", tcpSample);
+  assert.ok(filteredTcp.includes(":1F90"));
+  assert.equal(filteredTcp.includes(":69A2"), false);
+  assert.equal(filteredTcp.includes(":69a3"), false);
+
+  // Thread name & readlink helpers
+  assert.equal(paths.isFridaThreadName("gum-js-loop"), true);
+  assert.equal(paths.isFridaThreadName("gmain"), true);
+  assert.equal(paths.isFridaThreadName("gdbus"), true);
+  assert.equal(paths.isFridaThreadName("RenderThread"), false);
+  assert.equal(paths.isSuspiciousReadlinkTarget("/memfd:frida-agent-64.so"), true);
+  assert.equal(paths.isSuspiciousReadlinkTarget("/data/adb/ksu/bin/ksud"), true);
+  assert.equal(paths.isSuspiciousReadlinkTarget("/system/lib64/libc.so"), false);
+});
+
+test("avoidance/paths.ts shell probe classifier handles direct argv and sh -c expressions", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  // Direct su invocations -> throw-enoent
+  assert.equal(paths.classifyShellProbe(["su"])?.action, "throw-enoent");
+  assert.equal(paths.classifyShellProbe(["/system/bin/su", "-c", "id"])?.action, "throw-enoent");
+  assert.equal(paths.classifyShellProbe(["/system/xbin/su"])?.action, "throw-enoent");
+
+  // which / command -v / type probes -> exit-1
+  assert.equal(paths.classifyShellProbe(["/system/bin/which", "su"])?.action, "exit-1");
+  assert.equal(paths.classifyShellProbe(["which", "magisk"])?.action, "exit-1");
+  const fridaWhich = paths.classifyShellProbe(["which", "frida-server"]);
+  assert.equal(fridaWhich?.action, "exit-1");
+  assert.equal(fridaWhich?.kind, "frida-probe");
+  assert.equal(paths.classifyShellProbe(["sh", "-c", "which su"])?.action, "exit-1");
+  assert.equal(paths.classifyShellProbe(["sh", "-c", "command -v su"])?.action, "exit-1");
+  assert.equal(paths.classifyShellProbe(["sh", "-c", "type su"])?.action, "exit-1");
+
+  // mount | grep <root-token> MUST classify as exit-1 (NOT filter-mount)
+  const mountGrep = paths.classifyShellProbe([
+    "/system/bin/sh",
+    "-c",
+    "mount | grep -iE 'magisk|ksu|kernelsu'",
+  ]);
+  assert.equal(mountGrep?.action, "exit-1");
+  assert.equal(mountGrep?.kind, "root-probe");
+
+  // Single-string popen/system forms
+  assert.equal(paths.classifyShellProbe(["mount | grep magisk"])?.action, "exit-1");
+  assert.equal(paths.classifyShellProbe(["which su"])?.action, "exit-1");
+  assert.equal(paths.classifyShellProbe(["su -c id"])?.action, "throw-enoent");
+
+  // Bare mount -> filter-mount
+  assert.equal(paths.classifyShellProbe(["mount"])?.action, "filter-mount");
+  assert.equal(paths.classifyShellProbe(["/system/bin/mount"])?.action, "filter-mount");
+  assert.equal(paths.classifyShellProbe(["/system/bin/sh", "-c", "mount"])?.action, "filter-mount");
+
+  // getprop <spoofed_key> -> echo-prop
+  const gpDebug = paths.classifyShellProbe(["getprop", "ro.debuggable"]);
+  assert.equal(gpDebug?.action, "echo-prop");
+  assert.equal(gpDebug?.value, "0");
+
+  const gpVb = paths.classifyShellProbe(["/system/bin/sh", "-c", "getprop ro.boot.verifiedbootstate"]);
+  assert.equal(gpVb?.action, "echo-prop");
+  assert.equal(gpVb?.value, "green");
+
+  // Normal commands -> null (never broken)
+  assert.equal(paths.classifyShellProbe(["getprop", "ro.product.model"]), null);
+  assert.equal(paths.classifyShellProbe(["ls", "-la", "/sdcard"]), null);
+  assert.equal(paths.classifyShellProbe(["id"]), null);
+  assert.equal(paths.classifyShellProbe(["/system/bin/sh", "-c", "echo support"]), null);
+  assert.equal(paths.classifyShellProbe(["pm", "list", "packages"]), null);
+});
+
+test("regression: O(N) 512 KB UTF-8 encode/decode round-trip in runtime.ts", async () => {
+  const { exports: rt } = await loadTsModuleInVm("src/common/runtime.ts");
+
+  const line =
+    "7f000000-7f010000 r-xp 00000000 fd:00 123 /data/café/🔥/libexample.so\n";
+  const repeatCount = Math.ceil((512 * 1024) / Buffer.byteLength(line, "utf8"));
+  const bigText = line.repeat(repeatCount);
+  assert.ok(Buffer.byteLength(bigText, "utf8") >= 512 * 1024);
+
+  const t0 = Date.now();
+  const encoded = rt.encodeUtf8Bytes(bigText);
+  const decoded = rt.decodeUtf8Bytes(encoded);
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(encoded.byteLength, Buffer.byteLength(bigText, "utf8"));
+  assert.equal(decoded, bigText);
+  assert.ok(
+    elapsedMs < 2000,
+    `512 KB UTF-8 round-trip took ${elapsedMs}ms (expected O(N) linear time)`
+  );
+});
+
+test("regression: smaps VMA block filtering, mountinfo overlay/KSU, POSIX path normalization, shell redirs, and readlink safety", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  // 1. smaps multi-VMA block filtering (first VMA and middle VMA suspicious)
+  const smapsSample = [
+    "70000000-70010000 r-xp 00000000 00:01 100 /memfd:frida-agent-64.so (deleted)",
+    "Size:                 64 kB",
+    "Rss:                  64 kB",
+    "VmFlags: rd ex mr mw me",
+    "71000000-71020000 r-xp 00000000 fd:00 200 /system/lib64/libc.so",
+    "Size:                128 kB",
+    "Rss:                  96 kB",
+    "VmFlags: rd ex mr mw me",
+    "72000000-72030000 r-xp 00000000 fd:01 300 /data/local/tmp/re.frida.server/frida-agent-64.so",
+    "Size:                192 kB",
+    "Rss:                 128 kB",
+    "VmFlags: rd ex mr mw me",
+    "73000000-73010000 r--p 00000000 fd:00 400 /data/app/com.example/base.apk",
+    "Size:                 64 kB",
+    "Rss:                  32 kB",
+    "VmFlags: rd mr mw me",
+    "",
+  ].join("\n");
+  const filteredSmaps = paths.filterProcContent("smaps", smapsSample);
+  assert.ok(filteredSmaps.includes("/system/lib64/libc.so"));
+  assert.ok(filteredSmaps.includes("/data/app/com.example/base.apk"));
+  assert.equal(filteredSmaps.includes("frida-agent"), false);
+  assert.equal(filteredSmaps.includes("Size:                192 kB"), false);
+  // First line must be the first surviving VMA header (no orphaned Size/Rss/VmFlags from dropped first VMA)
+  assert.ok(filteredSmaps.startsWith("71000000-71020000"));
+  assert.equal(
+    filteredSmaps.trim().split("\n").length,
+    8,
+    "exactly 2 surviving VMAs x 4 lines each"
+  );
+
+  // 2. mountinfo overlay mounts on /system, /vendor, /product, /odm and - overlay KSU
+  const mountinfoSample = [
+    "31 1 253:0 / /system ro,seclabel,relatime - ext4 /dev/block/dm-0 ro",
+    "32 1 0:42 / /system ro,relatime - overlay KSU rw,lowerdir=/system",
+    "33 1 0:43 / /vendor/etc ro,relatime - overlay overlay rw,lowerdir=/vendor/etc",
+    "34 1 0:44 / /product ro,relatime - overlay overlay rw",
+    "35 1 0:45 / /odm/bin ro,relatime - overlay overlay rw",
+    "36 1 254:0 / /data rw,seclabel,relatime - f2fs /dev/block/dm-5 rw",
+    "37 1 0:19 / /data/local/tmp rw,nosuid - tmpfs tmpfs rw",
+    "",
+  ].join("\n");
+  const filteredMountinfo = paths.filterProcContent("mounts", mountinfoSample);
+  assert.ok(filteredMountinfo.includes("ext4 /dev/block/dm-0"));
+  assert.ok(filteredMountinfo.includes("f2fs /dev/block/dm-5"));
+  assert.ok(filteredMountinfo.includes("tmpfs tmpfs"));
+  assert.equal(filteredMountinfo.includes("- overlay KSU"), false);
+  assert.equal(filteredMountinfo.includes("/vendor/etc"), false);
+  assert.equal(filteredMountinfo.includes("/product"), false);
+  assert.equal(filteredMountinfo.includes("/odm/bin"), false);
+
+  // 3. POSIX lexical '.' and '..' resolution in normalizePath + downstream classifiers
+  assert.equal(paths.normalizePath("/proc/self/./maps"), "/proc/self/maps");
+  assert.equal(paths.normalizePath("/proc/self/../self/maps"), "/proc/self/maps");
+  assert.equal(paths.normalizePath("/system/bin/su/."), "/system/bin/su");
+  assert.equal(
+    paths.normalizePath(
+      "/data/user/0/com.example.app/../../0/com.topjohnwu.magisk/files"
+    ),
+    "/data/user/0/com.topjohnwu.magisk/files"
+  );
+  assert.equal(paths.normalizePath("/data/adb/magisk/.."), "/data/adb");
+
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/./maps"), "maps");
+  assert.equal(paths.classifySensitiveProcPath("/proc/self/../self/maps"), "maps");
+  assert.equal(paths.isHiddenRootOrFridaPath("/system/bin/su/.")?.kind, "root-probe");
+  assert.equal(
+    paths.isHiddenRootOrFridaPath(
+      "/data/user/0/com.example.app/../../0/com.topjohnwu.magisk/files"
+    )?.kind,
+    "root-probe"
+  );
+  assert.equal(paths.isHiddenRootOrFridaPath("/data/adb/magisk/.."), null);
+
+  // 4. Shell probe redirections, "|| true", and anchored mount|grep
+  const gpRedir = paths.classifyShellProbe([
+    "sh",
+    "-c",
+    "getprop ro.debuggable 2>/dev/null",
+  ]);
+  assert.equal(gpRedir?.action, "echo-prop");
+  assert.equal(gpRedir?.value, "0");
+
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "mount 2>/dev/null"])?.action,
+    "filter-mount"
+  );
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "which su || true"])?.action,
+    "exit-1"
+  );
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "echo mount | grep magisk"]),
+    null
+  );
+
+  // 5. readlink target safety with selfPkg ("com.fridascope.fixture") vs real Frida targets
+  assert.equal(
+    paths.isSuspiciousReadlinkTarget(
+      "/data/data/com.fridascope.fixture",
+      "com.fridascope.fixture"
+    ),
+    false
+  );
+  assert.equal(
+    paths.isSuspiciousReadlinkTarget(
+      "/data/app/~~abc==/com.fridascope.fixture-xyz==/base.apk",
+      "com.fridascope.fixture"
+    ),
+    false
+  );
+  assert.equal(
+    paths.isSuspiciousReadlinkTarget(
+      "/data/app/~~abc==/com.fridascope.fixture-xyz==/base.apk",
+      null
+    ),
+    false
+  );
+  assert.equal(
+    paths.isSuspiciousReadlinkTarget(
+      "/memfd:frida-agent-64.so (deleted)",
+      "com.fridascope.fixture"
+    ),
+    true
+  );
+  assert.equal(
+    paths.isSuspiciousReadlinkTarget(
+      "/data/local/tmp/frida-server",
+      "com.fridascope.fixture"
+    ),
+    true
+  );
+
+  // 6. LOW-1..LOW-4 regressions
+  assert.equal(
+    paths.isHiddenRootOrFridaPath(
+      "/data/user/0/com.example.app/files/frida-server-docs.txt"
+    ),
+    null
+  );
+  assert.equal(paths.isFridaThreadName("gmain_app"), false);
+  assert.equal(paths.isFridaThreadName("gmain"), true);
+  assert.equal(
+    paths.sanitizeBuildFingerprint(
+      "google/userdebug_proto/kodiak:17/BP1A/12345:userdebug/test-keys"
+    ),
+    "google/userdebug_proto/kodiak:17/BP1A/12345:user/release-keys"
+  );
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["toString"], undefined);
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["constructor"], undefined);
 });

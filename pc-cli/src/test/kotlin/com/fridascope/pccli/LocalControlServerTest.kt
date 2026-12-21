@@ -219,6 +219,7 @@ class LocalControlServerTest {
             val started = json.decodeFromString<StartTraceResponse>(startResp.body())
             assertEquals("RUNNING", started.status)
             assertEquals(2100, started.pid)
+            assertFalse(started.avoidRootDetection)
             val sid = started.sessionId
 
             // Emit 7 distinct events (including canary secrets + detections + drops)
@@ -306,6 +307,7 @@ class LocalControlServerTest {
             val parsedReport = json.decodeFromString<SessionReport>(rawReport)
             assertEquals(sid, parsedReport.sessionId)
             assertEquals("pc", parsedReport.mode)
+            assertFalse(parsedReport.avoidRootDetection)
             assertEquals(7, parsedReport.events.size)
             assertEquals(1, parsedReport.detections.size)
             assertEquals(4, parsedReport.droppedEvents)
@@ -317,6 +319,7 @@ class LocalControlServerTest {
             assertEquals(1, sessions.size)
             assertEquals(sid, sessions[0].sessionId)
             assertEquals(7, sessions[0].eventCount)
+            assertFalse(sessions[0].avoidRootDetection)
         } finally {
             server.stop(0)
             tmpDir.deleteRecursively()
@@ -529,6 +532,77 @@ class LocalControlServerTest {
             assertTrue(closeIdx >= 0, "Expected session-1-close in timeline=$timeline")
             assertTrue(firstRemoveIdx > closeIdx, "Expected session-1-close before forward-remove in timeline=$timeline")
             assertTrue(addIdx > firstRemoveIdx, "Expected forward-add after forward-remove in timeline=$timeline")
+        } finally {
+            server.stop(0)
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun propagatesExplicitAvoidRootDetectionFlagThroughEngineReportAndSessions() {
+        val tmpDir = Files.createTempDirectory("fridascope-avoid-root-srv-").toFile()
+        val transport = FakeTransport()
+        val observedAvoidFlags = mutableListOf<Boolean>()
+        val engine = TraceEngine(
+            transport = transport,
+            mode = "pc",
+            sessionStore = SessionStore(tmpDir),
+            checkpointIntervalMs = 60_000L,
+            scriptLoaderWithOptions = { _, avoid ->
+                observedAvoidFlags.add(avoid)
+                "// stub avoid=$avoid"
+            },
+        )
+        val server = LocalControlServer(
+            engine = engine,
+            adbClient = null,
+            host = "127.0.0.1",
+            port = 0,
+            directLoopback = true,
+            mode = "pc",
+        )
+        try {
+            server.start()
+            val base = server.baseUrl
+
+            // Default (omitted) -> false
+            val defaultStartResp = httpPost(
+                "$base/traces/start",
+                """{"package":"com.fridascope.fixture","mode":"spawn"}""",
+            )
+            assertEquals(200, defaultStartResp.statusCode())
+            val defaultStarted = json.decodeFromString<StartTraceResponse>(defaultStartResp.body())
+            assertFalse(defaultStarted.avoidRootDetection)
+            val defaultStopResp = httpPost("$base/traces/stop", """{"session_id":"${defaultStarted.sessionId}"}""")
+            assertEquals(200, defaultStopResp.statusCode())
+            assertFalse(json.decodeFromString<StopTraceResponse>(defaultStopResp.body()).avoidRootDetection)
+
+            // Explicit avoid_root_detection = true -> propagated to engine, start/stop responses, report, and sessions
+            val enabledStartResp = httpPost(
+                "$base/traces/start",
+                """{"package":"com.fridascope.fixture","mode":"spawn","avoid_root_detection":true}""",
+            )
+            assertEquals(200, enabledStartResp.statusCode())
+            val enabledStarted = json.decodeFromString<StartTraceResponse>(enabledStartResp.body())
+            assertTrue(enabledStarted.avoidRootDetection)
+            assertEquals(listOf(false, true), observedAvoidFlags)
+
+            val enabledStopResp = httpPost("$base/traces/stop", """{"session_id":"${enabledStarted.sessionId}"}""")
+            assertEquals(200, enabledStopResp.statusCode())
+            assertTrue(json.decodeFromString<StopTraceResponse>(enabledStopResp.body()).avoidRootDetection)
+
+            val reportResp = httpGet("$base/traces/${enabledStarted.sessionId}/report")
+            assertEquals(200, reportResp.statusCode())
+            val parsedReport = json.decodeFromString<SessionReport>(reportResp.body())
+            assertTrue(parsedReport.avoidRootDetection)
+            assertTrue(reportResp.body().contains(""""avoid_root_detection": true"""))
+
+            val sessionsResp = httpGet("$base/sessions")
+            assertEquals(200, sessionsResp.statusCode())
+            val sessionsById = json.decodeFromString<SessionsResponse>(sessionsResp.body()).sessions
+                .associateBy { it.sessionId }
+            assertEquals(false, sessionsById[defaultStarted.sessionId]?.avoidRootDetection)
+            assertEquals(true, sessionsById[enabledStarted.sessionId]?.avoidRootDetection)
         } finally {
             server.stop(0)
             tmpDir.deleteRecursively()

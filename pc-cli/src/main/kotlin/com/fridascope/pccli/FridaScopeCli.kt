@@ -251,6 +251,7 @@ class FridaScopeCli(
         var sessionsDir = defaultSessionsDir
         var localPort = AdbClient.DEFAULT_FRIDA_PORT
         var directLoopback = false
+        var avoidRootDetection = false
         var quiet = false
 
         var i = 0
@@ -300,6 +301,14 @@ class FridaScopeCli(
                     directLoopback = true
                     i += 1
                 }
+                "--avoid-root-detection" -> {
+                    avoidRootDetection = true
+                    i += 1
+                }
+                "--no-avoid-root-detection" -> {
+                    avoidRootDetection = false
+                    i += 1
+                }
                 "--quiet" -> {
                     quiet = true
                     i += 1
@@ -307,8 +316,9 @@ class FridaScopeCli(
                 "-h", "--help" -> {
                     outLine(
                         "Usage: fridascope-cli trace --package <pkg> [--device <serial>] [--mode spawn|attach] " +
-                            "[--profiles network,file,...] [--duration <sec>] [--out <file.json>] " +
-                            "[--sessions-dir <dir>] [--port <localPort>] [--direct-loopback] [--quiet]"
+                            "[--profiles network,file,...] [--avoid-root-detection|--no-avoid-root-detection] " +
+                            "[--duration <sec>] [--out <file.json>] [--sessions-dir <dir>] [--port <localPort>] " +
+                            "[--direct-loopback] [--quiet]"
                     )
                     return 0
                 }
@@ -431,6 +441,7 @@ class FridaScopeCli(
                 attachMode = attachMode,
                 profiles = profiles,
                 address = address,
+                avoidRootDetection = avoidRootDetection,
             )
             if (startResult.isFailure) {
                 val cause = startResult.exceptionOrNull()
@@ -445,7 +456,8 @@ class FridaScopeCli(
                 val targetDesc = resolvedSerial?.let { "device=$it ($address)" } ?: address
                 errLine(
                     "Tracing $targetPackage (pid=${snap.pid ?: "?"}, session=$sessionId, " +
-                        "mode=${attachMode.name.lowercase(Locale.US)}, profiles=${profiles.joinToString(",") { it.id }}, $targetDesc). " +
+                        "mode=${attachMode.name.lowercase(Locale.US)}, profiles=${profiles.joinToString(",") { it.id }}, " +
+                        "avoid_root_detection=$avoidRootDetection, $targetDesc). " +
                         "Press Ctrl+C to stop."
                 )
             }
@@ -551,6 +563,7 @@ class FridaScopeCli(
                     eventCount = meta.eventCount,
                     detectionCount = meta.detectionCount,
                     droppedEvents = meta.droppedEvents,
+                    avoidRootDetection = meta.avoidRootDetection,
                 )
             }
             outLine(json.encodeToString(SessionsResponse(items)))
@@ -838,8 +851,9 @@ class FridaScopeCli(
               fridascope-cli apps [--device <serial>] [--user|--system|--all] [--running] [--port <localPort>] [--json]
               fridascope-cli profiles [--json]
               fridascope-cli trace --package <pkg> [--device <serial>] [--mode spawn|attach]
-                                   [--profiles network,file,...] [--duration <sec>] [--out <file.json>]
-                                   [--sessions-dir <dir>] [--port <localPort>] [--direct-loopback] [--quiet]
+                                   [--profiles network,file,...] [--avoid-root-detection|--no-avoid-root-detection]
+                                   [--duration <sec>] [--out <file.json>] [--sessions-dir <dir>]
+                                   [--port <localPort>] [--direct-loopback] [--quiet]
               fridascope-cli sessions [--sessions-dir <dir>] [--show <session_id>]
                                       [--pull <session_id> --device <serial> --out <file>] [--json]
               fridascope-cli serve [--host 127.0.0.1] [--port 27045] [--device <serial>]

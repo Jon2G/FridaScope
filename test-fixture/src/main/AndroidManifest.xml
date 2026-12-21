@@ -5,6 +5,16 @@
     <!-- Optional runtime permission; MainActivity safely catches SecurityException when ungranted. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
+    <!-- Android 11+ package visibility for root-detection self-check when avoidance is OFF. -->
+    <queries>
+        <package android:name="com.topjohnwu.magisk" />
+        <package android:name="me.weishu.kernelsu" />
+        <package android:name="me.bmax.apatch" />
+        <package android:name="org.lsposed.manager" />
+        <package android:name="com.joeykrim.rootcheck" />
+        <package android:name="com.atominvention.rootchecker" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:label="FridaScope Fixture"

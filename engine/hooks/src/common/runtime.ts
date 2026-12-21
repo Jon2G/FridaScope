@@ -29,6 +29,7 @@ export interface ResolvedAgentConfig {
   profiles: ProfileId[];
   noiseFilter: boolean;
   detections: boolean;
+  avoidRootDetection: boolean;
   unknownProfiles: string[];
 }
 
@@ -48,6 +49,25 @@ const startedAtMs = Date.now();
 const pendingEvents: HookEvent[] = [];
 const teardownCallbacks: Array<() => void> = [];
 const recentDetections = new Map<string, number>();
+const internalFsBypassCounts = new Map<number, number>();
+
+export function enterInternalFsBypass(tid: number): void {
+  const prev = internalFsBypassCounts.get(tid) ?? 0;
+  internalFsBypassCounts.set(tid, prev + 1);
+}
+
+export function leaveInternalFsBypass(tid: number): void {
+  const prev = internalFsBypassCounts.get(tid) ?? 0;
+  if (prev <= 1) {
+    internalFsBypassCounts.delete(tid);
+  } else {
+    internalFsBypassCounts.set(tid, prev - 1);
+  }
+}
+
+export function isInternalFsBypass(tid: number): boolean {
+  return (internalFsBypassCounts.get(tid) ?? 0) > 0;
+}
 
 let javaTeardownRunner: ((fn: () => void) => void) | null = null;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
@@ -84,6 +104,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
 
   const noiseFilter = raw?.noiseFilter !== false;
   const detections = raw?.detections !== false;
+  const avoidRootDetection = raw?.avoidRootDetection === true;
   const unknownProfiles: string[] = [];
 
   if (!raw || raw.profiles === undefined || raw.profiles === null) {
@@ -91,6 +112,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
       profiles: [...ALL_PROFILES],
       noiseFilter,
       detections,
+      avoidRootDetection,
       unknownProfiles,
     };
   }
@@ -100,6 +122,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
       profiles: [...ALL_PROFILES],
       noiseFilter,
       detections,
+      avoidRootDetection,
       unknownProfiles: ["<non-array-profiles>"],
     };
   }
@@ -128,6 +151,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
     profiles: Array.from(selected),
     noiseFilter,
     detections,
+    avoidRootDetection,
     unknownProfiles,
   };
 }
@@ -308,37 +332,42 @@ export function findNativeExport(
 
 const UTF8_READ_CHUNK_BYTES = 64;
 
-function decodeUtf8Bytes(bytes: Uint8Array): string {
-  if (bytes.length === 0) return "";
-  let out = "";
+const UTF8_DECODE_CHUNK_UNITS = 4096;
+
+export function decodeUtf8Bytes(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 0) return "";
+  const parts: string[] = [];
+  const chunk: number[] = [];
   let i = 0;
-  while (i < bytes.length) {
+
+  while (i < len) {
     const b0 = bytes[i];
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      chunk.push(b0);
       i += 1;
-    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < len) {
       const b1 = bytes[i + 1];
       if ((b1 & 0xc0) === 0x80) {
         const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-        out += cp >= 0x80 ? String.fromCharCode(cp) : "\uFFFD";
+        chunk.push(cp >= 0x80 ? cp : 0xfffd);
         i += 2;
       } else {
-        out += "\uFFFD";
+        chunk.push(0xfffd);
         i += 1;
       }
-    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < len) {
       const b1 = bytes[i + 1];
       const b2 = bytes[i + 2];
       if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80) {
         const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-        out += cp >= 0x800 ? String.fromCharCode(cp) : "\uFFFD";
+        chunk.push(cp >= 0x800 ? cp : 0xfffd);
         i += 3;
       } else {
-        out += "\uFFFD";
+        chunk.push(0xfffd);
         i += 1;
       }
-    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < len) {
       const b1 = bytes[i + 1];
       const b2 = bytes[i + 2];
       const b3 = bytes[i + 3];
@@ -353,21 +382,74 @@ function decodeUtf8Bytes(bytes: Uint8Array): string {
           ((b2 & 0x3f) << 6) |
           (b3 & 0x3f);
         if (cp >= 0x10000 && cp <= 0x10ffff) {
-          out += String.fromCodePoint(cp);
+          const adj = cp - 0x10000;
+          chunk.push(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
         } else {
-          out += "\uFFFD";
+          chunk.push(0xfffd);
         }
         i += 4;
       } else {
-        out += "\uFFFD";
+        chunk.push(0xfffd);
         i += 1;
       }
     } else {
-      out += "\uFFFD";
+      chunk.push(0xfffd);
       i += 1;
     }
+
+    if (chunk.length >= UTF8_DECODE_CHUNK_UNITS) {
+      parts.push(String.fromCharCode.apply(null, chunk));
+      chunk.length = 0;
+    }
   }
-  return out;
+
+  if (chunk.length > 0) {
+    parts.push(String.fromCharCode.apply(null, chunk));
+  }
+  return parts.length === 1 ? parts[0] : parts.join("");
+}
+
+export function encodeUtf8Bytes(text: string): Uint8Array {
+  const len = text.length;
+  if (len === 0) return new Uint8Array(0);
+  let cap = Math.max(64, len + (len >> 2));
+  let buf = new Uint8Array(cap);
+  let pos = 0;
+
+  for (let i = 0; i < len; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+
+    if (pos + 4 > cap) {
+      cap = Math.max(cap * 2, pos + 4);
+      const nextBuf = new Uint8Array(cap);
+      nextBuf.set(buf.subarray(0, pos), 0);
+      buf = nextBuf;
+    }
+
+    if (cp < 0x80) {
+      buf[pos++] = cp;
+    } else if (cp < 0x800) {
+      buf[pos++] = 0xc0 | (cp >> 6);
+      buf[pos++] = 0x80 | (cp & 0x3f);
+    } else if (cp < 0x10000) {
+      buf[pos++] = 0xe0 | (cp >> 12);
+      buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+      buf[pos++] = 0x80 | (cp & 0x3f);
+    } else {
+      buf[pos++] = 0xf0 | (cp >> 18);
+      buf[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+      buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+      buf[pos++] = 0x80 | (cp & 0x3f);
+    }
+  }
+  return buf.subarray(0, pos);
 }
 
 function clampReadableBytes(ptr: NativePointer, requested: number): number {
@@ -588,6 +670,7 @@ export function disposeAll(): void {
     flushTimer = null;
   }
   flushEvents();
+  internalFsBypassCounts.clear();
 
   const callbacks = teardownCallbacks.splice(0, teardownCallbacks.length);
   const runCallbacks = () => {

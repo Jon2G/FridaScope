@@ -367,4 +367,161 @@ class ReportParityTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun parityHandlesElevenKeySchemaLegacyTenKeyBackwardCompatAndAvoidRootDetectionMismatch() {
+        val legacyTenKeyStandalone = """
+            {
+              "session_id": "legacy-s1",
+              "package": "com.fridascope.fixture",
+              "started_at": "2026-12-21T07:00:00Z",
+              "stopped_at": "2026-12-21T07:01:00Z",
+              "mode": "standalone",
+              "profiles": ["network"],
+              "events": [
+                { "t": 0.1, "category": "network", "api": "OkHttp.newCall", "args": { "host": "api.example.com" }, "count": 1 }
+              ],
+              "summary": { "by_category": { "network": 1 }, "hosts": ["api.example.com"] },
+              "detections": [],
+              "dropped_events": 0
+            }
+        """.trimIndent()
+
+        val elevenKeyPcFalse = """
+            {
+              "session_id": "new-p1",
+              "package": "com.fridascope.fixture",
+              "started_at": "2026-12-21T08:00:00Z",
+              "stopped_at": "2026-12-21T08:01:00Z",
+              "mode": "pc",
+              "profiles": ["network"],
+              "events": [
+                { "t": 0.1, "category": "network", "api": "OkHttp.newCall", "args": { "host": "api.example.com" }, "count": 1 }
+              ],
+              "summary": { "by_category": { "network": 1 }, "hosts": ["api.example.com"] },
+              "detections": [],
+              "dropped_events": 0,
+              "avoid_root_detection": false
+            }
+        """.trimIndent()
+
+        val elevenKeyStandaloneTrue = elevenKeyPcFalse
+            .replace(""""session_id": "new-p1"""", """"session_id": "new-s2"""")
+            .replace(""""mode": "pc"""", """"mode": "standalone"""")
+            .replace(""""avoid_root_detection": false""", """"avoid_root_detection": true""")
+
+        val elevenKeyPcTrue = elevenKeyPcFalse
+            .replace(""""session_id": "new-p1"""", """"session_id": "new-p2"""")
+            .replace(""""avoid_root_detection": false""", """"avoid_root_detection": true""")
+
+        // 1. Legacy 10-key v0.1.0 report vs 11-key report with avoid_root_detection=false => PASSES
+        val legacyVsFalse = ReportParityChecker.compare(legacyTenKeyStandalone, elevenKeyPcFalse)
+        assertTrue(legacyVsFalse.equivalent, "Expected legacy 10-key vs 11-key(false) parity OK, diffs=${legacyVsFalse.differences}")
+
+        // 2. 11-key(true) vs 11-key(true) => PASSES
+        val bothTrue = ReportParityChecker.compare(elevenKeyStandaloneTrue, elevenKeyPcTrue)
+        assertTrue(bothTrue.equivalent, "Expected 11-key(true) parity OK, diffs=${bothTrue.differences}")
+
+        // 3. 11-key(true) vs 11-key(false) => FAILS
+        val trueVsFalse = ReportParityChecker.compare(elevenKeyStandaloneTrue, elevenKeyPcFalse)
+        assertFalse(trueVsFalse.equivalent)
+        assertTrue(trueVsFalse.differences.any { it.contains("avoid_root_detection") })
+
+        // 4. Legacy 10-key (implicitly false) vs 11-key(true) => FAILS
+        val legacyVsTrue = ReportParityChecker.compare(legacyTenKeyStandalone, elevenKeyPcTrue)
+        assertFalse(legacyVsTrue.equivalent)
+        assertTrue(legacyVsTrue.differences.any { it.contains("avoid_root_detection") })
+
+        // 5. Unknown extra top-level key => FAILS with structured ParityResult (no exception)
+        val unknownKeyPc = elevenKeyPcFalse.replace(
+            """"avoid_root_detection": false""",
+            """"avoid_root_detection": false, "unexpected_field": 123""",
+        )
+        val unknownKeyResult = ReportParityChecker.compare(elevenKeyPcFalse, unknownKeyPc)
+        assertFalse(unknownKeyResult.equivalent)
+        assertTrue(
+            unknownKeyResult.differences.any { it.contains("unknown top-level keys") && it.contains("unexpected_field") },
+            "Expected structured unknown-key difference, got=${unknownKeyResult.differences}",
+        )
+    }
+
+    @Test
+    fun cliTraceSupportsAvoidRootDetectionAndNoAvoidRootDetectionFlags() {
+        val tmpDir = Files.createTempDirectory("fridascope-cli-avoid-flags-").toFile()
+        try {
+            val outDefault = File(tmpDir, "default.json")
+            val outEnabled = File(tmpDir, "enabled.json")
+            val outDisabled = File(tmpDir, "disabled.json")
+            val sessionsDir = File(tmpDir, "sessions")
+
+            val stdout = ByteArrayOutputStream()
+            val stderr = ByteArrayOutputStream()
+            val cli = FridaScopeCli(
+                transportFactory = { ScriptedTransport(DETERMINISTIC_FIXTURE_MESSAGES, onStartEmitImmediately = true) },
+                out = PrintStream(stdout, true, Charsets.UTF_8),
+                err = PrintStream(stderr, true, Charsets.UTF_8),
+                defaultSessionsDir = sessionsDir,
+            )
+
+            // Default -> avoid_root_detection: false
+            assertEquals(
+                0,
+                cli.execute(
+                    arrayOf(
+                        "trace",
+                        "--package", "com.fridascope.fixture",
+                        "--direct-loopback",
+                        "--duration", "1",
+                        "--out", outDefault.absolutePath,
+                        "--sessions-dir", sessionsDir.absolutePath,
+                    )
+                ),
+            )
+            assertTrue(outDefault.readText(Charsets.UTF_8).contains(""""avoid_root_detection": false"""))
+
+            // --avoid-root-detection -> avoid_root_detection: true
+            assertEquals(
+                0,
+                cli.execute(
+                    arrayOf(
+                        "trace",
+                        "--package", "com.fridascope.fixture",
+                        "--direct-loopback",
+                        "--avoid-root-detection",
+                        "--duration", "1",
+                        "--out", outEnabled.absolutePath,
+                        "--sessions-dir", sessionsDir.absolutePath,
+                    )
+                ),
+            )
+            assertTrue(outEnabled.readText(Charsets.UTF_8).contains(""""avoid_root_detection": true"""))
+
+            // --no-avoid-root-detection overrides earlier --avoid-root-detection -> false
+            assertEquals(
+                0,
+                cli.execute(
+                    arrayOf(
+                        "trace",
+                        "--package", "com.fridascope.fixture",
+                        "--direct-loopback",
+                        "--avoid-root-detection",
+                        "--no-avoid-root-detection",
+                        "--duration", "1",
+                        "--out", outDisabled.absolutePath,
+                        "--sessions-dir", sessionsDir.absolutePath,
+                    )
+                ),
+            )
+            assertTrue(outDisabled.readText(Charsets.UTF_8).contains(""""avoid_root_detection": false"""))
+
+            // Help documents both flags
+            stdout.reset()
+            assertEquals(0, cli.execute(arrayOf("trace", "--help")))
+            val helpText = stdout.toString(Charsets.UTF_8)
+            assertTrue(helpText.contains("--avoid-root-detection"))
+            assertTrue(helpText.contains("--no-avoid-root-detection"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

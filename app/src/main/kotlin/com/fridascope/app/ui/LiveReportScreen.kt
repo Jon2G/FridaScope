@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,6 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fridascope.app.DEFAULT_MAX_RENDERED_ROWS
 import com.fridascope.app.FridaScopeViewModel
 import com.fridascope.app.filterAndCapEvents
+import com.fridascope.app.resolveDisplayedAvoidRootDetection
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceEvent
@@ -88,12 +91,14 @@ private val REPORT_CATEGORIES = listOf(
 fun LiveReportScreen(
     vm: FridaScopeViewModel,
     onBack: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val engineState by vm.engineState.collectAsStateWithLifecycle()
     val liveDisplay by vm.displayedLiveSnapshot.collectAsStateWithLifecycle()
     val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
     val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
     val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
+    val avoidRootDetection by vm.avoidRootDetection.collectAsStateWithLifecycle()
     val reportFilter by vm.reportFilter.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
     val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
@@ -191,6 +196,11 @@ fun LiveReportScreen(
             HookProfile.entries.filter { it in active }.map { it.displayName }
         }
     }
+    val displayedAvoidRootDetection = resolveDisplayedAvoidRootDetection(
+        viewingSaved = viewingSaved,
+        engineState = engineState,
+        preferenceValue = avoidRootDetection,
+    )
 
     Scaffold(
         containerColor = FridaColors.Background,
@@ -265,24 +275,55 @@ fun LiveReportScreen(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = {
-                        vm.refreshSavedSessions()
-                        showSessionsSheet = true
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text("Sessions", style = MaterialTheme.typography.labelMedium)
+                    OutlinedButton(
+                        onClick = {
+                            vm.refreshSavedSessions()
+                            showSessionsSheet = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("Sessions", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = FridaColors.Secondary,
+                        )
+                    }
                 }
             }
 
-            // Active profile badges
-            if (activeProfileLabels.isNotEmpty()) {
+            // Active profile badges + transparent Avoid root indicator
+            if (activeProfileLabels.isNotEmpty() || displayedAvoidRootDetection) {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (displayedAvoidRootDetection) {
+                        Surface(
+                            color = FridaColors.SuccessSurface,
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(1.dp, FridaColors.Primary.copy(alpha = 0.6f)),
+                        ) {
+                            Text(
+                                text = "Avoid root: ON",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FridaColors.Primary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     activeProfileLabels.forEach { label ->
                         Surface(
                             color = FridaColors.SurfaceElevated,

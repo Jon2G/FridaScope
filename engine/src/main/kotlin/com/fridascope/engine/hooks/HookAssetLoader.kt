@@ -12,6 +12,7 @@ object HookAssetLoader {
     private data class AgentConfig(
         val profiles: List<String>,
         val noiseFilter: Boolean,
+        val avoidRootDetection: Boolean = false,
     )
 
     private val compactJson = Json {
@@ -21,6 +22,7 @@ object HookAssetLoader {
     fun buildConfigPreamble(
         profiles: Set<HookProfile>,
         noiseFilter: Boolean = true,
+        avoidRootDetection: Boolean = false,
     ): String {
         val orderedIds = HookProfile.entries
             .filter { it in profiles }
@@ -29,6 +31,7 @@ object HookAssetLoader {
             AgentConfig(
                 profiles = orderedIds,
                 noiseFilter = noiseFilter,
+                avoidRootDetection = avoidRootDetection,
             )
         )
         return "globalThis.__FRIDASCOPE_CONFIG__ = $configJson;\n"
@@ -37,14 +40,18 @@ object HookAssetLoader {
     fun loadProfilesScript(
         profiles: Set<HookProfile>,
         noiseFilter: Boolean = true,
+        avoidRootDetection: Boolean = false,
     ): String {
         val stream = HookAssetLoader::class.java.classLoader
             ?.getResourceAsStream(AGENT_BUNDLE_ASSET)
             ?: error("Missing bundled hook script resource: $AGENT_BUNDLE_ASSET. Run :engine:buildHookBundles.")
         val bundle = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        return buildConfigPreamble(profiles, noiseFilter) + bundle
+        return buildConfigPreamble(profiles, noiseFilter, avoidRootDetection) + bundle
     }
 
-    fun loadProfileScript(profile: HookProfile, noiseFilter: Boolean = true): String =
-        loadProfilesScript(setOf(profile), noiseFilter)
+    fun loadProfileScript(
+        profile: HookProfile,
+        noiseFilter: Boolean = true,
+        avoidRootDetection: Boolean = false,
+    ): String = loadProfilesScript(setOf(profile), noiseFilter, avoidRootDetection)
 }

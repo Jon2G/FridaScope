@@ -16,10 +16,10 @@ Target app process ──frida-server (127.0.0.1:27042)──▶ Shared :engine 
 All modes share **one engine**, **one bundled Frida 17 hook suite** (`engine/hooks/`), **one mandatory non-bypassable secret redactor**, and **one canonical JSON report schema**:
 
 - **`:engine`** — Shared Kotlin/JVM module with C/JNI `frida-core-devkit` (`17.32.1`) bindings (`android-arm64` 16 KB page-aligned + desktop `windows-x86_64` / `linux-x86_64`), self-contained `agent.bundle.js` (embeds `frida-java-bridge`), mandatory `SecretRedactor`, bounded `EventAggregator`, factual `DetectionObserver`, and atomic `SessionStore`.
-- **`:app`** — Rooted Android Jetpack Compose app with App Selector (async cached icons, search, `User`/`System`/`All`, persisted `Recents`, live `frida-server` PIDs), Live API Report (`Start`/`Stop`, `Pause`/`Resume`, category/text filters, `Clear`, SAF JSON export, Detection Banner, Saved Sessions sheet), `TraceForegroundService` (`specialUse`), KernelSU/Magisk loopback `frida-server` manager, and `"La mirilla"` adaptive + monochrome vector icon.
+- **`:app`** — Rooted Android Jetpack Compose app with App Selector (async cached icons, search, `User`/`System`/`All`, persisted `Recents`, live `frida-server` PIDs), Live API Report (`Start`/`Stop`, `Pause`/`Resume`, category/text filters, `Clear`, SAF JSON export, Detection Banner, Saved Sessions sheet), Settings (persisted **Avoid root detection** toggle), **About** screen (app metadata + tappable GitHub project link), `TraceForegroundService` (`specialUse`), KernelSU/Magisk loopback `frida-server` manager, and `"La mirilla"` adaptive + monochrome vector icon.
 - **`:pc-cli`** — Desktop Kotlin/JVM CLI (`devices`, `apps`, `profiles`, `trace`, `sessions`, `serve`, `parity`) over `adb forward` plus a loopback-only local control HTTP server (`127.0.0.1`).
 - **`mcp-server/`** — Thin Python FastMCP server exposing 8 policy-safe tools over `stdio` or loopback `HTTP/SSE` (runs on PC over ADB or on-device in Termux on `127.0.0.1`).
-- **`:test-fixture`** — Deterministic Android debug APK exercising all 6 hook categories, Phase 3 canary secrets, read-only `/system/bin/su` probes, and a 2,000-call burst test.
+- **`:test-fixture`** — Deterministic Android debug APK exercising all 6 hook categories, Phase 3 canary secrets, read-only `/system/bin/su` probes, a 2,000-call burst test, and a 5-layer Root-Guarded App Check validation flow.
 
 ---
 
@@ -65,6 +65,7 @@ $cli = ".\pc-cli\build\install\fridascope-cli\bin\fridascope-cli.bat"
 & $cli apps --user
 & $cli profiles
 & $cli trace --package com.example.app --profiles network,file,crypto,ipc,location,lifecycle --duration 20 --out session.json
+& $cli trace --package com.example.app --avoid-root-detection --duration 20 --out session_avoid.json
 & $cli sessions --pull <session_id> --out standalone.json
 & $cli parity --standalone standalone.json --pc session.json --relaxed
 ```
@@ -115,9 +116,42 @@ Selectable hook categories: `network`, `file`, `crypto`, `ipc`, `location`, `lif
   "detections": [
     { "t": 1.018, "kind": "root-probe", "signal": "File.exists", "detail": "/system/xbin/su" }
   ],
-  "dropped_events": 0
+  "dropped_events": 0,
+  "avoid_root_detection": false
 }
 ```
+
+---
+
+## Root-Detection Avoidance
+
+Some target apps detect a rooted device or Frida instrumentation and refuse to run or alter behavior during tracing. FridaScope provides explicit, transparent userspace countermeasures implemented inside the shared `:engine` hook bundle (`engine/hooks/src/avoidance/`):
+
+- **Android app (`:app`):** Controlled via **Settings → Avoid root detection** (persisted across restarts, **enabled by default**). Applies to new trace sessions; toggling mid-session takes effect on the next session. Active state is shown in the App Selector summary and as an `Avoid root: ON` badge in the Live Report when enabled.
+- **PC CLI (`:pc-cli`) & MCP (`mcp-server/`):** Defaults to `false` for `v0.1.0` backward compatibility. Opt in explicitly with `--avoid-root-detection` (or `--no-avoid-root-detection`) in `fridascope-cli trace`, `"avoid_root_detection": true` on `POST /traces/start`, or `avoid_root_detection=True` on the MCP `start_trace` tool.
+- **Zero delta when OFF:** When `avoid_root_detection` is `false`, no avoidance hooks are installed — runtime hook behavior matches `v0.1.0`.
+- **Transparent & factual:** Every session records `"avoid_root_detection": true|false` in the canonical JSON report (and Markdown report metadata), and observed root/Frida probes are **still recorded verbatim in `detections[]`** even when avoidance is ON. TLS certificate pinning is never bypassed.
+
+### Covered Userspace Vectors
+
+1. **Filesystem hiding:** Hides known root binaries (`su`, `daemonsu`, `ksud`, `busybox`, `magisk*`, `apd`), Magisk/KernelSU/APatch/LSPosed/Frida artifact paths, and root-manager data directories across `java.io.File`, `java.nio.file.Files`, and `libc` (`access`, `faccessat`, `stat`, `lstat`, `fstatat`, `open`, `openat`, `fopen`).
+2. **Build & system property spoofing:** Spoofs `Build.TAGS` (`release-keys`), `Build.TYPE` (`user`), `Build.FINGERPRINT` tokens, `android.os.SystemProperties`, and native `libc` `__system_property_get` / `__system_property_find` / `__system_property_read*` (`ro.build.tags`, `ro.debuggable=0`, `ro.secure=1`, `ro.boot.verifiedbootstate=green`, `ro.boot.flash.locked=1`, etc.).
+3. **Package visibility filtering:** Filters Magisk, KernelSU, APatch, LSPosed/Xposed, SuperSU, and common root-checker/cloak packages from `PackageManager` queries (`getPackageInfo`, `getApplicationInfo`, `getInstalledPackages`, `getInstalledApplications`, `queryIntentActivities`, etc.) while exempting the traced app's own package.
+4. **Process, mount & Frida artifact masking:** Filters `/proc/self/maps`, `/proc/self/mounts`/`mountinfo`, `/proc/self/status` (`TracerPid: 0` + thread names), `/proc/self/task/*/comm`, and `/proc/net/tcp*` via seekable filtered file descriptors; masks Frida default loopback ports (`27042`/`27043`) and root/Frida `AF_UNIX` sockets on `connect()`, Frida thread names in `pthread_getname_np()`, and artifact paths in `readlink()`/`readlinkat()`.
+5. **Command execution:** Intercepts `su`, `which su`, `mount` / `mount | grep ...`, and spoofed `getprop` probes across `ProcessBuilder.start()` (covering `Runtime.exec`), `popen()`, and `system()`.
+
+### Explicitly Out of Scope
+
+- **Play Integrity / hardware key attestation** cannot be bypassed from userspace hooks; apps requiring strong device integrity may still refuse to run.
+- **Kernel-level detection** (custom kernel fingerprints, SUSFS state, raw syscalls outside `libc`) is outside the scope of userspace hooks.
+
+---
+
+## About Screen & Standing App Convention
+
+FridaScope includes an **About** screen reachable from **Settings → About FridaScope**, showing the app name, version (`versionName` + `versionCode`), a short description, and a tappable link to [`https://github.com/Jon2G/FridaScope`](https://github.com/Jon2G/FridaScope).
+
+> **Standing convention:** Every published app always ships an About screen with a link to its GitHub project.
 
 ---
 
@@ -126,7 +160,7 @@ Selectable hook categories: `network`, `file`, `crypto`, `ipc`, `location`, `lif
 - **Mandatory Engine-Level Redaction:** `SecretRedactor` executes inside `:engine` before any event, log, stack trace, UI state, persisted JSON file, export, or MCP response. Rules execute **redact-before-truncate + post-truncation re-scan** using deterministic markers (`[REDACTED:AUTHORIZATION]`, `[REDACTED:COOKIE]`, `[REDACTED:TOKEN]`, `[REDACTED:CRYPTO_KEY]`, `[REDACTED:SECRET]`). No CLI flag, environment variable, debug mode, or MCP parameter can disable redaction.
 - **No Target Repackaging:** Target apps are instrumented strictly via `frida-server` spawn/attach on a rooted device — never APK repackaging or Frida Gadget injection.
 - **Loopback-Only Transport:** `frida-server`, `LocalControlServer`, and optional MCP HTTP/SSE bind strictly to `127.0.0.1`.
-- **Factual Detection Reporting (Zero Silent Bypasses):** Root checks, Frida artifact/maps probes, and TLS certificate-pinning behavior are reported verbatim in `detections[]` — never hidden or bypassed silently.
+- **Factual Detection Reporting (Zero Silent Bypasses & Zero TLS-Pinning Bypasses):** Root checks, Frida artifact/maps probes, and TLS certificate-pinning behavior are always reported verbatim in `detections[]`. Userspace root-detection avoidance is strictly explicit and transparently recorded in `avoid_root_detection`; TLS certificate pinning is never altered or bypassed.
 
 ---
 

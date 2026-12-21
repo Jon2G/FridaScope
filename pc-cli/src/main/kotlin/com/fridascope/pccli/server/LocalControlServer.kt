@@ -76,6 +76,8 @@ data class StartTraceRequest(
     val packageName: String,
     val mode: String = "spawn",
     val profiles: List<String>? = null,
+    @SerialName("avoid_root_detection")
+    val avoidRootDetection: Boolean = false,
 )
 
 @Serializable
@@ -84,6 +86,8 @@ data class StartTraceResponse(
     val sessionId: String,
     val pid: Int? = null,
     val status: String,
+    @SerialName("avoid_root_detection")
+    val avoidRootDetection: Boolean = false,
 )
 
 @Serializable
@@ -105,6 +109,8 @@ data class StopTraceResponse(
     val detectionCount: Int,
     @SerialName("dropped_events")
     val droppedEvents: Int,
+    @SerialName("avoid_root_detection")
+    val avoidRootDetection: Boolean = false,
 )
 
 @Serializable
@@ -141,6 +147,8 @@ data class SessionListItem(
     val detectionCount: Int,
     @SerialName("dropped_events")
     val droppedEvents: Int,
+    @SerialName("avoid_root_detection")
+    val avoidRootDetection: Boolean = false,
 )
 
 @Serializable
@@ -603,6 +611,7 @@ class LocalControlServer(
                 attachMode = attachMode,
                 profiles = profiles,
                 address = address,
+                avoidRootDetection = req.avoidRootDetection,
             )
 
             if (startResult.isFailure) {
@@ -626,6 +635,7 @@ class LocalControlServer(
                 sessionId = sessionId,
                 pid = snapshot.pid,
                 status = snapshot.status.name,
+                avoidRootDetection = snapshot.avoidRootDetection,
             )
         }
 
@@ -680,6 +690,7 @@ class LocalControlServer(
                 summary = report.summary,
                 detectionCount = report.detections.size,
                 droppedEvents = report.droppedEvents,
+                avoidRootDetection = report.avoidRootDetection,
             )
         }
 
@@ -754,6 +765,7 @@ class LocalControlServer(
                 eventCount = meta.eventCount,
                 detectionCount = meta.detectionCount,
                 droppedEvents = meta.droppedEvents,
+                avoidRootDetection = meta.avoidRootDetection,
             )
         }
         sendJson(exchange, 200, responseJson.encodeToString(SessionsResponse(items)))

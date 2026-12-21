@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,6 +83,7 @@ import kotlinx.coroutines.withContext
 fun AppSelectorScreen(
     vm: FridaScopeViewModel,
     onOpenLiveReport: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val installedApps by vm.installedApps.collectAsStateWithLifecycle()
     val isLoadingApps by vm.isLoadingApps.collectAsStateWithLifecycle()
@@ -92,6 +94,7 @@ fun AppSelectorScreen(
     val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
     val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
     val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
+    val avoidRootDetection by vm.avoidRootDetection.collectAsStateWithLifecycle()
     val serverDiagnostics by vm.serverDiagnostics.collectAsStateWithLifecycle()
     val serverActionInProgress by vm.serverActionInProgress.collectAsStateWithLifecycle()
     val serverStatus by vm.serverStatus.collectAsStateWithLifecycle()
@@ -181,7 +184,10 @@ fun AppSelectorScreen(
                         color = FridaColors.TextMuted,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     OutlinedButton(
                         onClick = {
                             manualPackageDraft = selectedPackage
@@ -199,6 +205,16 @@ fun AppSelectorScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Text("Sessions (${savedSessions.size})", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = FridaColors.Secondary,
+                        )
                     }
                 }
             }
@@ -251,6 +267,19 @@ fun AppSelectorScreen(
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = FridaColors.Secondary,
+                            )
+                            Text(
+                                text = "·",
+                                color = FridaColors.TextMuted,
+                            )
+                            Text(
+                                text = if (avoidRootDetection) "Avoid root: ON" else "Avoid root: OFF",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (avoidRootDetection) FridaColors.Primary else FridaColors.TextMuted,
+                                fontWeight = if (avoidRootDetection) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Icon(

@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -24,14 +25,37 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.fridascope.app.service.TraceForegroundService
+import com.fridascope.app.ui.AboutScreen
 import com.fridascope.app.ui.AppSelectorScreen
 import com.fridascope.app.ui.FridaScopeTheme
 import com.fridascope.app.ui.LiveReportScreen
+import com.fridascope.app.ui.SettingsScreen
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
+import java.util.Locale
+
+private object Routes {
+    const val APP_SELECTOR = "app_selector"
+    const val LIVE_REPORT = "live_report"
+    const val SETTINGS = "settings"
+    const val ABOUT = "about"
+}
+
+private data class DebugAutomationRequest(
+    val id: Int,
+    val targetPackage: String?,
+    val attachMode: String?,
+    val profiles: String?,
+    val autoStart: Boolean,
+    val avoidRootDetectionOverride: Boolean?,
+)
 
 class MainActivity : ComponentActivity() {
     private var openLiveReportSignal by mutableIntStateOf(0)
+    private var openScreenSignal by mutableIntStateOf(0)
+    private var pendingOpenScreenRoute by mutableStateOf<String?>(null)
+    private var debugRequestCounter = 0
+    private var debugAutomationRequest by mutableStateOf<DebugAutomationRequest?>(null)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -42,16 +66,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationsPermissionIfNeeded()
-
-        if (intent?.getBooleanExtra(TraceForegroundService.EXTRA_OPEN_LIVE_REPORT, false) == true) {
-            openLiveReportSignal += 1
-        }
-
-        val allowIntentAutomation = BuildConfig.DEBUG
-        val autoPkg = if (allowIntentAutomation) intent?.getStringExtra("target_package") else null
-        val autoMode = if (allowIntentAutomation) intent?.getStringExtra("attach_mode") else null
-        val autoProfiles = if (allowIntentAutomation) intent?.getStringExtra("profiles") else null
-        val autoStart = allowIntentAutomation && (intent?.getBooleanExtra("auto_start", false) ?: false)
+        handleLaunchIntent(intent)
 
         setContent {
             FridaScopeTheme {
@@ -60,11 +75,10 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     FridaScopeApp(
-                        initialPackage = autoPkg,
-                        initialMode = autoMode,
-                        initialProfiles = autoProfiles,
-                        autoStart = autoStart,
+                        debugAutomationRequest = debugAutomationRequest,
                         openLiveReportSignal = openLiveReportSignal,
+                        openScreenSignal = openScreenSignal,
+                        pendingOpenScreenRoute = pendingOpenScreenRoute,
                     )
                 }
             }
@@ -74,8 +88,57 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+
         if (intent.getBooleanExtra(TraceForegroundService.EXTRA_OPEN_LIVE_REPORT, false)) {
             openLiveReportSignal += 1
+        }
+
+        if (!BuildConfig.DEBUG) return
+
+        val requestedScreen = intent.getStringExtra("open_screen")
+            ?.trim()
+            ?.lowercase(Locale.US)
+        val resolvedRoute = when (requestedScreen) {
+            "settings" -> Routes.SETTINGS
+            "about" -> Routes.ABOUT
+            "live_report" -> Routes.LIVE_REPORT
+            "app_selector" -> Routes.APP_SELECTOR
+            else -> null
+        }
+        if (resolvedRoute != null) {
+            pendingOpenScreenRoute = resolvedRoute
+            openScreenSignal += 1
+        }
+
+        val autoPkg = intent.getStringExtra("target_package")
+        val autoMode = intent.getStringExtra("attach_mode")
+        val autoProfiles = intent.getStringExtra("profiles")
+        val autoStart = intent.getBooleanExtra("auto_start", false)
+        val avoidOverride = if (intent.hasExtra("avoid_root_detection")) {
+            intent.getBooleanExtra("avoid_root_detection", true)
+        } else {
+            null
+        }
+
+        if (!autoPkg.isNullOrBlank() ||
+            !autoMode.isNullOrBlank() ||
+            !autoProfiles.isNullOrBlank() ||
+            autoStart
+        ) {
+            debugRequestCounter += 1
+            debugAutomationRequest = DebugAutomationRequest(
+                id = debugRequestCounter,
+                targetPackage = autoPkg,
+                attachMode = autoMode,
+                profiles = autoProfiles,
+                autoStart = autoStart,
+                avoidRootDetectionOverride = avoidOverride,
+            )
         }
     }
 
@@ -93,66 +156,104 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun FridaScopeApp(
-    initialPackage: String?,
-    initialMode: String?,
-    initialProfiles: String?,
-    autoStart: Boolean,
+    debugAutomationRequest: DebugAutomationRequest?,
     openLiveReportSignal: Int,
+    openScreenSignal: Int,
+    pendingOpenScreenRoute: String?,
     vm: FridaScopeViewModel = viewModel(),
 ) {
     val navController = rememberNavController()
 
     LaunchedEffect(openLiveReportSignal) {
-        if (openLiveReportSignal > 0 && navController.currentDestination?.route != "live_report") {
-            navController.navigate("live_report") {
+        if (openLiveReportSignal > 0 && navController.currentDestination?.route != Routes.LIVE_REPORT) {
+            navController.navigate(Routes.LIVE_REPORT) {
                 launchSingleTop = true
             }
         }
     }
 
-    LaunchedEffect(initialPackage, initialMode, initialProfiles, autoStart) {
-        if (!initialPackage.isNullOrBlank()) {
-            vm.selectPackage(initialPackage)
+    LaunchedEffect(openScreenSignal) {
+        val targetRoute = pendingOpenScreenRoute
+        if (openScreenSignal > 0 &&
+            targetRoute != null &&
+            navController.currentDestination?.route != targetRoute
+        ) {
+            navController.navigate(targetRoute) {
+                launchSingleTop = true
+            }
         }
-        if (initialMode.equals("attach", ignoreCase = true)) {
+    }
+
+    LaunchedEffect(debugAutomationRequest?.id) {
+        val request = debugAutomationRequest ?: return@LaunchedEffect
+        if (!request.targetPackage.isNullOrBlank()) {
+            vm.selectPackage(request.targetPackage)
+        }
+        if (request.attachMode.equals("attach", ignoreCase = true)) {
             vm.selectAttachMode(AttachMode.ATTACH)
-        } else if (initialMode.equals("spawn", ignoreCase = true)) {
+        } else if (request.attachMode.equals("spawn", ignoreCase = true)) {
             vm.selectAttachMode(AttachMode.SPAWN)
         }
-        if (!initialProfiles.isNullOrBlank()) {
-            val parsed = runCatching { HookProfile.parseCsv(initialProfiles) }.getOrNull()
+        if (!request.profiles.isNullOrBlank()) {
+            val parsed = runCatching { HookProfile.parseCsv(request.profiles) }.getOrNull()
             if (!parsed.isNullOrEmpty()) {
                 vm.selectProfiles(parsed)
             }
         }
-        if (autoStart) {
-            navController.navigate("live_report") {
+        if (request.autoStart) {
+            navController.navigate(Routes.LIVE_REPORT) {
                 launchSingleTop = true
             }
-            vm.startTrace()
+            vm.startTrace(avoidRootDetectionOverride = request.avoidRootDetectionOverride)
         }
     }
 
     NavHost(
         navController = navController,
-        startDestination = "app_selector",
+        startDestination = Routes.APP_SELECTOR,
         modifier = Modifier
             .fillMaxSize()
             .safeDrawingPadding(),
     ) {
-        composable("app_selector") {
+        composable(Routes.APP_SELECTOR) {
             AppSelectorScreen(
                 vm = vm,
                 onOpenLiveReport = {
-                    navController.navigate("live_report") {
+                    navController.navigate(Routes.LIVE_REPORT) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenSettings = {
+                    navController.navigate(Routes.SETTINGS) {
                         launchSingleTop = true
                     }
                 },
             )
         }
-        composable("live_report") {
+        composable(Routes.LIVE_REPORT) {
             LiveReportScreen(
                 vm = vm,
+                onBack = { navController.popBackStack() },
+                onOpenSettings = {
+                    navController.navigate(Routes.SETTINGS) {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                vm = vm,
+                onBack = { navController.popBackStack() },
+                onOpenAbout = {
+                    navController.navigate(Routes.ABOUT) {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable(Routes.ABOUT) {
+            AboutScreen(
                 onBack = { navController.popBackStack() },
             )
         }
