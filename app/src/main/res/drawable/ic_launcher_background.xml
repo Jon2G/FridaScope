@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Near-black developer-tool field -->
+    <path
+        android:fillColor="#0B0F14"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Subtle optical scope interior disk -->
+    <path
+        android:fillColor="#0F161F"
+        android:pathData="M54,30a24,24 0 1,0 0,48a24,24 0 1,0 0,-48z" />
+
+    <!-- Concentric scope calibration rings -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,20a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z"
+        android:strokeWidth="1.0"
+        android:strokeColor="#16222E" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,10a44,44 0 1,0 0,88a44,44 0 1,0 0,-88z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#121A24" />
+
+    <!-- Subtle diagonal scope alignment hairlines -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M32.8,32.8 L24.3,24.3 M75.2,32.8 L83.7,24.3 M32.8,75.2 L24.3,83.7 M75.2,75.2 L83.7,83.7"
+        android:strokeWidth="1.1"
+        android:strokeColor="#16222E"
+        android:strokeLineCap="round" />
+</vector>

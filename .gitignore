@@ -17,3 +17,9 @@ Thumbs.db
 app/.cxx/
 engine/native/build-*/
 .kotlin/sessions/
+mcp-server/.venv/
+mcp-server/**/__pycache__/
+mcp-server/.pytest_cache/
+mcp-server/dist/
+mcp-server/*.egg-info/
+mcp-server/src/*.egg-info/

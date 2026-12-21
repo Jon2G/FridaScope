@@ -13,8 +13,8 @@ android {
         applicationId = "com.fridascope.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = (project.findProperty("versionName") as String?) ?: "0.1.0-alpha.1"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 100
+        versionName = (project.findProperty("versionName") as String?) ?: "0.1.0"
 
         ndk {
             abiFilters += "arm64-v8a"

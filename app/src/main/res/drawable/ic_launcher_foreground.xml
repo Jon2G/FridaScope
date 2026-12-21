@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- "La mirilla" neon-green scope reticle ring (centered inside 66dp safe zone) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,31a23,23 0 1,0 0,46a23,23 0 1,0 0,-46z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#00E676" />
+
+    <!-- 4 cardinal crosshair ticks (N / S / E / W) in neon cyan -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24.5 L54,33.5 M54,74.5 L54,83.5 M24.5,54 L33.5,54 M74.5,54 L83.5,54"
+        android:strokeWidth="3.0"
+        android:strokeColor="#00E5FF"
+        android:strokeLineCap="round" />
+
+    <!-- Subtle inner 45-degree calibration marks -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M67.8,40.2 L69.2,38.8 M40.2,40.2 L38.8,38.8 M67.8,67.8 L69.2,69.2 M40.2,67.8 L38.8,69.2"
+        android:strokeWidth="1.5"
+        android:strokeColor="#B3E6EDF3"
+        android:strokeLineCap="round" />
+
+    <!-- Centered bold </> code brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47.0,47.5 L40.5,54.0 L47.0,60.5 M61.0,47.5 L67.5,54.0 L61.0,60.5"
+        android:strokeWidth="3.2"
+        android:strokeColor="#E6EDF3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M56.8,45.5 L51.2,62.5"
+        android:strokeWidth="3.0"
+        android:strokeColor="#00E5FF"
+        android:strokeLineCap="round" />
+</vector>

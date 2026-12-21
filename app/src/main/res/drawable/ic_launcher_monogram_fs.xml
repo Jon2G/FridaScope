@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Legacy / low-density FS monogram fallback -->
+    <path
+        android:fillColor="#0B0F14"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Subtle outer ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,12a42,42 0 1,0 0,84a42,42 0 1,0 0,-84z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#16222E" />
+
+    <!-- Neon green scope ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,22a32,32 0 1,0 0,64a32,32 0 1,0 0,-64z"
+        android:strokeWidth="4.0"
+        android:strokeColor="#00E676" />
+
+    <!-- 4 cardinal crosshair ticks -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,14 L54,25 M54,83 L54,94 M14,54 L25,54 M83,54 L94,54"
+        android:strokeWidth="3.8"
+        android:strokeColor="#00E5FF"
+        android:strokeLineCap="round" />
+
+    <!-- Bold geometric "F" -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50.0,40.0 L37.0,40.0 L37.0,68.0 M37.0,53.5 L47.5,53.5"
+        android:strokeWidth="5.2"
+        android:strokeColor="#E6EDF3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Bold geometric "S" -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M69.5,44.0 C68.0,40.8 64.8,39.8 61.8,40.2 C58.2,40.6 56.0,43.0 56.0,46.2 C56.0,49.8 59.0,51.6 63.2,53.2 C67.6,54.8 70.5,57.0 70.5,61.0 C70.5,65.2 67.2,68.0 62.5,68.0 C58.8,68.0 56.2,66.4 55.2,63.8"
+        android:strokeWidth="5.2"
+        android:strokeColor="#00E676"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

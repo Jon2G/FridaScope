@@ -1,0 +1,723 @@
+"""Unit, protocol, policy-boundary, pagination, and canary tests for fridascope-mcp."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from fridascope_mcp.client import (
+    ControlServerError,
+    LocalControlClient,
+    validate_device_serial,
+    validate_loopback_host,
+    validate_loopback_url,
+    validate_session_id,
+)
+from fridascope_mcp.markdown_renderer import render_report_markdown
+from fridascope_mcp.server import create_mcp_server, main, parse_args
+
+EXPECTED_TOOL_NAMES = {
+    "list_devices",
+    "list_apps",
+    "list_api_profiles",
+    "start_trace",
+    "stop_trace",
+    "get_live_events",
+    "get_report",
+    "list_sessions",
+}
+
+FORBIDDEN_POLICY_PARAMS = {
+    "disable_redaction",
+    "raw_secrets",
+    "bypass_pinning",
+    "bypass_root",
+    "bypass_frida",
+    "repackage",
+    "gadget",
+    "unredacted",
+    "no_redact",
+}
+
+CANARY_SECRETS = (
+    "CANARY_MCP_BEARER_8811",
+    "CANARY_MCP_COOKIE_7722",
+    "CANARY_MCP_APIKEY_6633",
+    "CANARY_MCP_AESKEY_5544",
+)
+
+CANONICAL_TOP_LEVEL_KEYS = {
+    "session_id",
+    "package",
+    "started_at",
+    "stopped_at",
+    "mode",
+    "profiles",
+    "events",
+    "summary",
+    "detections",
+    "dropped_events",
+}
+
+
+class FakeControlState:
+    """In-memory state backing the embedded fake LocalControlServer."""
+
+    def __init__(self) -> None:
+        self.active_session_id = "sess_mcp_01"
+        self.stopped = False
+        self.last_start_payload: dict[str, Any] | None = None
+        self.last_apps_query: dict[str, str] | None = None
+        self.events: list[dict[str, Any]] = [
+            {
+                "t": 0.10,
+                "category": "lifecycle",
+                "api": "Activity.onCreate",
+                "args": {"activity": "com.fridascope.fixture.MainActivity"},
+                "count": 1,
+            },
+            {
+                "t": 0.20,
+                "category": "network",
+                "api": "HttpURLConnection.setRequestProperty",
+                "args": {
+                    "url": "https://api.fixture.test/v1/me?api_key=[REDACTED:TOKEN]",
+                    "host": "api.fixture.test",
+                    "header": "Authorization",
+                    "value": "[REDACTED:AUTHORIZATION]",
+                },
+                "count": 3,
+            },
+            {
+                "t": 0.30,
+                "category": "network",
+                "api": "OkHttp.addHeader",
+                "args": {
+                    "host": "cdn.fixture.test",
+                    "header": "Cookie",
+                    "value": "[REDACTED:COOKIE]",
+                },
+                "count": 1,
+            },
+            {
+                "t": 0.40,
+                "category": "crypto",
+                "api": "SecretKeySpec.<init>",
+                "args": {
+                    "algorithm": "AES",
+                    "raw_key": "[REDACTED:CRYPTO_KEY]",
+                },
+                "count": 1,
+            },
+            {
+                "t": 0.50,
+                "category": "file",
+                "api": "FileOutputStream.<init>",
+                "args": {"path": "/data/user/0/com.fridascope.fixture/files/a.dat"},
+                "count": 1,
+            },
+            {
+                "t": 0.60,
+                "category": "ipc",
+                "api": "Context.startActivity",
+                "args": {"action": "android.intent.action.VIEW"},
+                "count": 2,
+            },
+            {
+                "t": 0.70,
+                "category": "location",
+                "api": "LocationManager.getLastKnownLocation",
+                "args": {"provider": "gps"},
+                "count": 1,
+            },
+        ]
+        self.detections: list[dict[str, Any]] = [
+            {
+                "t": 0.55,
+                "kind": "root-probe",
+                "signal": "File.exists",
+                "detail": "/system/xbin/su [REDACTED:AUTHORIZATION]",
+            },
+            {
+                "t": 0.65,
+                "kind": "frida-probe",
+                "signal": "openat",
+                "detail": "/proc/self/maps",
+            },
+        ]
+        self.dropped_events = 2
+
+    def canonical_report(self, session_id: str) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "package": "com.fridascope.fixture",
+            "started_at": "2026-12-21T08:00:00Z",
+            "stopped_at": "2026-12-21T08:01:00Z" if self.stopped else None,
+            "mode": "pc",
+            "profiles": ["network", "file", "crypto", "ipc", "location", "lifecycle"],
+            "events": list(self.events),
+            "summary": {
+                "by_category": {
+                    "lifecycle": 1,
+                    "network": 4,
+                    "crypto": 1,
+                    "file": 1,
+                    "ipc": 2,
+                    "location": 1,
+                },
+                "hosts": ["api.fixture.test", "cdn.fixture.test"],
+            },
+            "detections": list(self.detections),
+            "dropped_events": self.dropped_events,
+        }
+
+
+class EmbeddedFakeControlServer:
+    """Loopback ThreadingHTTPServer mimicking pc-cli's LocalControlServer."""
+
+    def __init__(self) -> None:
+        self.state = FakeControlState()
+        state = self.state
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                query = dict(urllib.parse.parse_qsl(parsed.query))
+
+                if path == "/health":
+                    self._send_json(200, {"status": "ok", "mode": "pc", "frida_version": "17.9.1-test"})
+                elif path == "/devices":
+                    self._send_json(
+                        200,
+                        {
+                            "devices": [
+                                {
+                                    "serial": "PIXEL11",
+                                    "state": "device",
+                                    "model": "Pixel_11_Pro_XL",
+                                    "product": "mustang",
+                                    "device": "mustang",
+                                }
+                            ]
+                        },
+                    )
+                elif path == "/apps":
+                    state.last_apps_query = query
+                    apps = [
+                        {"package": "com.fridascope.fixture", "system": False, "running": True, "pid": 4242},
+                        {"package": "com.example.idle", "system": False, "running": False, "pid": None},
+                        {"package": "com.android.settings", "system": True, "running": True, "pid": 1001},
+                    ]
+                    filt = query.get("filter", "user")
+                    if filt == "user":
+                        apps = [a for a in apps if not a["system"]]
+                    elif filt == "system":
+                        apps = [a for a in apps if a["system"]]
+                    if query.get("running") == "true":
+                        apps = [a for a in apps if a["running"]]
+                    self._send_json(200, {"apps": apps})
+                elif path == "/profiles":
+                    self._send_json(
+                        200,
+                        {
+                            "profiles": [
+                                {"id": p, "display_name": p.title(), "description": f"{p} hooks"}
+                                for p in ("network", "file", "crypto", "ipc", "location", "lifecycle")
+                            ]
+                        },
+                    )
+                elif path == "/sessions":
+                    self._send_json(
+                        200,
+                        {
+                            "sessions": [
+                                {
+                                    "session_id": state.active_session_id,
+                                    "package": "com.fridascope.fixture",
+                                    "started_at": "2026-12-21T08:00:00Z",
+                                    "stopped_at": "2026-12-21T08:01:00Z" if state.stopped else None,
+                                    "mode": "pc",
+                                    "profiles": ["network", "file", "crypto", "ipc", "location", "lifecycle"],
+                                    "event_count": 10,
+                                    "detection_count": 2,
+                                    "dropped_events": 2,
+                                }
+                            ]
+                        },
+                    )
+                elif path.startswith("/traces/") and path.endswith("/events"):
+                    sid = path.split("/")[2]
+                    if sid != state.active_session_id:
+                        self._send_json(404, {"error": f"Session '{sid}' not found"})
+                        return
+                    cursor = int(query.get("cursor", "0"))
+                    limit = int(query.get("limit", "100"))
+                    indexed = list(enumerate(state.events, start=1))
+                    matching = [(seq, ev) for seq, ev in indexed if seq > cursor]
+                    page = matching[:limit]
+                    has_more = len(matching) > limit
+                    next_cursor = page[-1][0] if page else cursor
+                    self._send_json(
+                        200,
+                        {
+                            "session_id": sid,
+                            "status": "STOPPED" if state.stopped else "RUNNING",
+                            "cursor": cursor,
+                            "next_cursor": next_cursor,
+                            "has_more": has_more,
+                            "events": [ev for _, ev in page],
+                            "detections": state.detections,
+                            "dropped_events": state.dropped_events,
+                        },
+                    )
+                elif path.startswith("/traces/") and path.endswith("/report"):
+                    sid = path.split("/")[2]
+                    if sid != state.active_session_id:
+                        self._send_json(404, {"error": f"Report for session '{sid}' not found"})
+                        return
+                    self._send_json(200, state.canonical_report(sid))
+                else:
+                    self._send_json(404, {"error": f"Unknown path {path}"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                body = json.loads(raw)
+
+                if self.path == "/traces/start":
+                    state.last_start_payload = body
+                    state.stopped = False
+                    self._send_json(
+                        200,
+                        {
+                            "session_id": state.active_session_id,
+                            "pid": 4242,
+                            "status": "RUNNING",
+                        },
+                    )
+                elif self.path == "/traces/stop":
+                    sid = body.get("session_id")
+                    if sid != state.active_session_id:
+                        self._send_json(404, {"error": f"Session '{sid}' not found"})
+                        return
+                    state.stopped = True
+                    report = state.canonical_report(sid)
+                    self._send_json(
+                        200,
+                        {
+                            "session_id": sid,
+                            "package": report["package"],
+                            "stopped_at": report["stopped_at"],
+                            "summary": report["summary"],
+                            "detection_count": len(report["detections"]),
+                            "dropped_events": report["dropped_events"],
+                        },
+                    )
+                else:
+                    self._send_json(404, {"error": f"Unknown path {self.path}"})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        port = self._server.server_address[1]
+        return f"http://127.0.0.1:{port}"
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=3.0)
+
+
+@pytest.fixture()
+def fake_control_server():
+    srv = EmbeddedFakeControlServer()
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+def _extract_tool_json_or_text(call_result: Any) -> Any:
+    """Decode FastMCP / MCP ClientSession call_tool return value."""
+    # FastMCP.call_tool() returns (content_blocks, structured_dict) or list[TextContent];
+    # ClientSession.call_tool() returns CallToolResult(content=[...], structuredContent=...).
+    if hasattr(call_result, "structuredContent") and call_result.structuredContent is not None:
+        sc = call_result.structuredContent
+        if isinstance(sc, dict) and set(sc.keys()) == {"result"}:
+            return sc["result"]
+        return sc
+    if isinstance(call_result, tuple) and len(call_result) == 2:
+        blocks, structured = call_result
+        if isinstance(structured, dict) and set(structured.keys()) == {"result"}:
+            return structured["result"]
+        if structured is not None:
+            return structured
+        content = blocks
+    elif hasattr(call_result, "content"):
+        content = call_result.content
+    else:
+        content = call_result
+
+    text = "".join(getattr(block, "text", str(block)) for block in content)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+async def test_all_8_tools_register_with_policy_safe_schemas(fake_control_server: EmbeddedFakeControlServer) -> None:
+    client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    mcp = create_mcp_server(client)
+
+    tools = await mcp.list_tools()
+    names = {tool.name for tool in tools}
+    assert names == EXPECTED_TOOL_NAMES
+
+    for tool in tools:
+        schema = tool.inputSchema or {}
+        props = set((schema.get("properties") or {}).keys())
+        forbidden_found = props.intersection(FORBIDDEN_POLICY_PARAMS)
+        assert not forbidden_found, f"Tool '{tool.name}' exposes forbidden params: {forbidden_found}"
+        # Also scan entire serialized schema text for forbidden policy-bypass flags
+        schema_str = json.dumps(schema).lower()
+        for bad in FORBIDDEN_POLICY_PARAMS:
+            assert bad not in schema_str, f"Tool '{tool.name}' schema mentions forbidden token '{bad}'"
+
+
+def test_loopback_only_enforcement_for_control_url_and_http_sse_host(
+    fake_control_server: EmbeddedFakeControlServer,
+) -> None:
+    # Valid loopback hosts & URLs
+    assert validate_loopback_host("127.0.0.1") == "127.0.0.1"
+    assert validate_loopback_host("localhost") == "127.0.0.1"
+    assert validate_loopback_url("http://localhost:27045/") == "http://127.0.0.1:27045"
+
+    # Reject non-loopback hosts for HTTP/SSE transport
+    for bad_host in ("0.0.0.0", "::", "192.168.1.10", "10.0.0.5", "example.com", ""):
+        with pytest.raises(ValueError):
+            validate_loopback_host(bad_host)
+        with pytest.raises(ValueError):
+            parse_args(["--transport", "sse", "--host", bad_host])
+        client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+        with pytest.raises(ValueError):
+            create_mcp_server(client, host=bad_host, port=27046)
+
+    # Reject non-loopback control URLs & invalid schemes/credentials
+    for bad_url in (
+        "http://0.0.0.0:27045",
+        "http://192.168.1.50:27045",
+        "http://example.com:27045",
+        "http://user:pass@127.0.0.1:27045",
+        "file:///etc/passwd",
+        "http://127.0.0.1",
+    ):
+        with pytest.raises(ValueError):
+            validate_loopback_url(bad_url)
+        with pytest.raises(ValueError):
+            parse_args(["--control-url", bad_url])
+
+    # Valid loopback FastMCP SSE & streamable-http apps instantiate cleanly bound to 127.0.0.1
+    ok_client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    ok_mcp = create_mcp_server(ok_client, host="localhost", port=27046)
+    assert ok_mcp.settings.host == "127.0.0.1"
+    assert ok_mcp.settings.port == 27046
+    assert ok_mcp.sse_app() is not None
+    assert ok_mcp.streamable_http_app() is not None
+
+    # CLI main() exits with code 2 on non-loopback host
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--transport", "sse", "--host", "0.0.0.0"])
+    assert exc_info.value.code == 2
+
+
+async def test_deterministic_cursor_pagination_zero_skips_zero_duplicates(
+    fake_control_server: EmbeddedFakeControlServer,
+) -> None:
+    client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    mcp = create_mcp_server(client)
+
+    collected: list[tuple[str, str]] = []
+    cursor = 0
+    pages = 0
+    while True:
+        res = await mcp.call_tool(
+            "get_live_events",
+            {"session_id": "sess_mcp_01", "cursor": cursor, "limit": 3},
+        )
+        page = _extract_tool_json_or_text(res)
+        assert page["session_id"] == "sess_mcp_01"
+        assert page["cursor"] == cursor
+        assert page["dropped_events"] == 2
+        assert len(page["detections"]) == 2
+        for ev in page["events"]:
+            collected.append((ev["category"], ev["api"]))
+        cursor = page["next_cursor"]
+        pages += 1
+        if not page["has_more"]:
+            break
+
+    # 7 events at limit=3 => 3 pages (3 + 3 + 1), zero skipped, zero duplicated
+    assert pages == 3
+    assert len(collected) == 7
+    assert len(set(collected)) == 7
+    assert cursor == 7
+
+    # Polling again at tail cursor yields empty page with unchanged cursor
+    tail = _extract_tool_json_or_text(
+        await mcp.call_tool("get_live_events", {"session_id": "sess_mcp_01", "cursor": cursor, "limit": 3})
+    )
+    assert tail["events"] == []
+    assert tail["next_cursor"] == 7
+    assert tail["has_more"] is False
+
+    # Limit clamping: 9999 -> 500, 0 -> 1
+    clamped = _extract_tool_json_or_text(
+        await mcp.call_tool("get_live_events", {"session_id": "sess_mcp_01", "cursor": 0, "limit": 0})
+    )
+    assert len(clamped["events"]) == 1
+    assert clamped["next_cursor"] == 1
+    assert clamped["has_more"] is True
+
+
+async def test_get_report_json_canonical_schema_markdown_and_zero_canary_leaks(
+    fake_control_server: EmbeddedFakeControlServer,
+) -> None:
+    client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    mcp = create_mcp_server(client)
+
+    # Full canonical JSON report
+    report_json = _extract_tool_json_or_text(
+        await mcp.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "json"})
+    )
+    assert set(report_json.keys()) == CANONICAL_TOP_LEVEL_KEYS
+    assert set(report_json["summary"].keys()) == {"by_category", "hosts"}
+    assert len(report_json["events"]) == 7
+    assert len(report_json["detections"]) == 2
+    assert report_json["dropped_events"] == 2
+
+    raw_json = json.dumps(report_json)
+    for marker in (
+        "[REDACTED:AUTHORIZATION]",
+        "[REDACTED:COOKIE]",
+        "[REDACTED:TOKEN]",
+        "[REDACTED:CRYPTO_KEY]",
+    ):
+        assert marker in raw_json
+    for canary in CANARY_SECRETS:
+        assert canary not in raw_json
+
+    # Bounded JSON report preserves summary while capping events[]
+    bounded_json = _extract_tool_json_or_text(
+        await mcp.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "json", "max_events": 2})
+    )
+    assert set(bounded_json.keys()) == CANONICAL_TOP_LEVEL_KEYS
+    assert len(bounded_json["events"]) == 2
+    assert bounded_json["summary"] == report_json["summary"]
+
+    # Markdown report rendered strictly from already-redacted canonical JSON
+    md = _extract_tool_json_or_text(
+        await mcp.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "markdown", "max_events": 4})
+    )
+    assert isinstance(md, str)
+    assert "# FridaScope Trace Report: `com.fridascope.fixture`" in md
+    assert "## Summary by Category" in md
+    assert "## Contacted Hosts" in md
+    assert "`api.fixture.test`" in md
+    assert "## Detections" in md
+    assert "`root-probe`" in md
+    assert "`frida-probe`" in md
+    assert "## Aggregated Events" in md
+    assert "bounded by `max_events=4`" in md
+    for marker in (
+        "[REDACTED:AUTHORIZATION]",
+        "[REDACTED:COOKIE]",
+        "[REDACTED:TOKEN]",
+        "[REDACTED:CRYPTO_KEY]",
+    ):
+        assert marker in md
+    for canary in CANARY_SECRETS:
+        assert canary not in md
+
+    # Direct renderer parity check
+    assert md == render_report_markdown(report_json, max_events=4)
+
+
+async def test_stdio_protocol_end_to_end_all_8_tools(fake_control_server: EmbeddedFakeControlServer) -> None:
+    """Spawn the real fridascope_mcp.server over MCP stdio and invoke all 8 tools end-to-end."""
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "fridascope_mcp.server",
+            "--transport",
+            "stdio",
+            "--control-url",
+            fake_control_server.base_url,
+            "--no-auto-start",
+        ],
+    )
+
+    async with stdio_client(server_params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+
+            listed = await session.list_tools()
+            assert {t.name for t in listed.tools} == EXPECTED_TOOL_NAMES
+
+            devices = _extract_tool_json_or_text(await session.call_tool("list_devices", {}))
+            assert devices["devices"][0]["serial"] == "PIXEL11"
+
+            apps = _extract_tool_json_or_text(
+                await session.call_tool("list_apps", {"filter": "user", "running_only": True})
+            )
+            assert len(apps["apps"]) == 1
+            assert apps["apps"][0]["package"] == "com.fridascope.fixture"
+
+            profiles = _extract_tool_json_or_text(await session.call_tool("list_api_profiles", {}))
+            assert len(profiles["profiles"]) == 6
+
+            started = _extract_tool_json_or_text(
+                await session.call_tool(
+                    "start_trace",
+                    {
+                        "package": "com.fridascope.fixture",
+                        "device": "PIXEL11",
+                        "mode": "spawn",
+                        "profiles": ["network", "crypto"],
+                    },
+                )
+            )
+            assert started["session_id"] == "sess_mcp_01"
+            assert started["pid"] == 4242
+            assert started["status"] == "RUNNING"
+            assert started["profiles"] == ["network", "crypto"]
+
+            live = _extract_tool_json_or_text(
+                await session.call_tool("get_live_events", {"session_id": "sess_mcp_01", "cursor": 0, "limit": 10})
+            )
+            assert len(live["events"]) == 7
+            assert live["next_cursor"] == 7
+
+            stopped = _extract_tool_json_or_text(
+                await session.call_tool("stop_trace", {"session_id": "sess_mcp_01"})
+            )
+            assert stopped["session_id"] == "sess_mcp_01"
+            assert stopped["detection_count"] == 2
+            assert stopped["stopped_at"] == "2026-12-21T08:01:00Z"
+
+            report = _extract_tool_json_or_text(
+                await session.call_tool("get_report", {"session_id": "sess_mcp_01", "format": "json"})
+            )
+            assert set(report.keys()) == CANONICAL_TOP_LEVEL_KEYS
+            assert report["mode"] == "pc"
+
+            sessions = _extract_tool_json_or_text(await session.call_tool("list_sessions", {}))
+            assert len(sessions["sessions"]) == 1
+            assert sessions["sessions"][0]["session_id"] == "sess_mcp_01"
+
+
+def test_session_id_device_validation_and_auto_start_lifecycle(tmp_path: Path) -> None:
+    for bad_id in ("", "../etc/passwd", "a/b", "a\\b", "sess;id", "x" * 65):
+        with pytest.raises(ValueError):
+            validate_session_id(bad_id)
+
+    for bad_serial in ("-e", "-d", "--help", ".bad"):
+        with pytest.raises(ValueError):
+            validate_device_serial(bad_serial)
+
+    # Unreachable control server with auto_start=False raises clear ControlServerError
+    offline = LocalControlClient("http://127.0.0.1:1", auto_start=False)
+    with pytest.raises(ControlServerError, match="not reachable"):
+        offline.list_devices()
+
+    # Unreachable control server with auto_start=True and missing binary raises actionable error
+    missing_bin = LocalControlClient(
+        "http://127.0.0.1:1",
+        auto_start=True,
+        cli_path=tmp_path / "does-not-exist",
+    )
+    with pytest.raises(ControlServerError, match="not found"):
+        missing_bin.list_devices()
+
+    # Real managed subprocess auto-start + clean termination on close()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    mock_script = tmp_path / "mock_serve.py"
+    mock_script.write_text(
+        """
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port = int(sys.argv[sys.argv.index("--port") + 1])
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "mode": "pc", "frida_version": "mock"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    if os.name == "nt":
+        launcher = tmp_path / "fake-cli.bat"
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{mock_script}" %*\r\n', encoding="utf-8")
+    else:
+        launcher = tmp_path / "fake-cli.sh"
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{mock_script}" "$@"\n', encoding="utf-8")
+        launcher.chmod(0o755)
+
+    managed = LocalControlClient(
+        f"http://127.0.0.1:{free_port}",
+        auto_start=True,
+        cli_path=launcher,
+        auto_start_timeout_seconds=8.0,
+    )
+    try:
+        health = managed.health()
+        assert health["status"] == "ok"
+        assert managed._managed_proc is not None
+        proc = managed._managed_proc
+        assert proc.poll() is None
+    finally:
+        managed.close()
+
+    assert managed._managed_proc is None
+    assert proc.poll() is not None

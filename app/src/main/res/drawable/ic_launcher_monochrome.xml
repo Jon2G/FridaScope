@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Single-color Material You monochrome reticle ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,31a23,23 0 1,0 0,46a23,23 0 1,0 0,-46z"
+        android:strokeWidth="3.4"
+        android:strokeColor="#FFFFFFFF" />
+
+    <!-- 4 cardinal crosshair ticks -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24.5 L54,33.5 M54,74.5 L54,83.5 M24.5,54 L33.5,54 M74.5,54 L83.5,54"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+
+    <!-- Centered </> code brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47.0,47.5 L40.5,54.0 L47.0,60.5 M56.8,45.5 L51.2,62.5 M61.0,47.5 L67.5,54.0 L61.0,60.5"
+        android:strokeWidth="3.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
