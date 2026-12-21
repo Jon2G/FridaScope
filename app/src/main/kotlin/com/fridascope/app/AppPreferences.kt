@@ -17,6 +17,10 @@ interface BooleanPreferenceStore {
      * immediate process kill (`am force-stop`) cannot lose the setting.
      */
     fun putBooleanSync(key: String, value: Boolean): Boolean
+
+    fun getInt(key: String, defaultValue: Int): Int = defaultValue
+
+    fun putIntSync(key: String, value: Int): Boolean = true
 }
 
 class SharedPreferencesBooleanStore(
@@ -27,6 +31,12 @@ class SharedPreferencesBooleanStore(
 
     override fun putBooleanSync(key: String, value: Boolean): Boolean =
         prefs.edit().putBoolean(key, value).commit()
+
+    override fun getInt(key: String, defaultValue: Int): Int =
+        prefs.getInt(key, defaultValue)
+
+    override fun putIntSync(key: String, value: Int): Boolean =
+        prefs.edit().putInt(key, value).commit()
 }
 
 /**
@@ -53,12 +63,27 @@ class AppPreferences(
     fun setCaptureNetworkBodies(enabled: Boolean): Boolean =
         store.putBooleanSync(KEY_CAPTURE_NETWORK_BODIES, enabled)
 
+    fun getFridaPort(): Int {
+        val raw = store.getInt(KEY_FRIDA_PORT, DEFAULT_FRIDA_PORT)
+        return if (raw in 1..65535) raw else DEFAULT_FRIDA_PORT
+    }
+
+    fun setFridaPort(port: Int): Boolean {
+        if (port !in 1..65535) return false
+        return store.putIntSync(KEY_FRIDA_PORT, port)
+    }
+
     companion object {
         const val PREFS_NAME = "fridascope_settings"
         const val KEY_AVOID_ROOT_DETECTION = "avoid_root_detection"
         const val DEFAULT_AVOID_ROOT_DETECTION = true
         const val KEY_CAPTURE_NETWORK_BODIES = "capture_network_bodies"
         const val DEFAULT_CAPTURE_NETWORK_BODIES = true
+        const val KEY_FRIDA_PORT = "frida_port"
+        const val DEFAULT_FRIDA_PORT = 27042
+
+        fun parseValidPort(raw: String): Int? =
+            raw.trim().toIntOrNull()?.takeIf { it in 1..65535 }
     }
 }
 

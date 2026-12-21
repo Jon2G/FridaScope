@@ -56,7 +56,7 @@ adb shell "su -c 'nohup /data/local/tmp/frida-server -l 127.0.0.1:27042 -D </dev
 
 1. Download the latest signed APK (`fridascope-<version>.apk`) from **[GitHub Releases](https://github.com/Jon2G/FridaScope/releases)** and install it on your device:
    ```bash
-   adb install -r fridascope-0.2.0.apk
+   adb install -r fridascope-0.3.0.apk
    ```
 2. Open **FridaScope** and grant root permission if prompted so the app can manage the loopback `frida-server`.
 3. Verify the status banner shows `127.0.0.1:27042` ready (or tap **Start Loopback**).

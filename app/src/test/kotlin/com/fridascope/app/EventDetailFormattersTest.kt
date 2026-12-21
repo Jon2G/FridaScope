@@ -136,4 +136,53 @@ class EventDetailFormattersTest {
         assertTrue(prefs.setCaptureNetworkBodies(false))
         assertFalse(prefs.isCaptureNetworkBodiesEnabled())
     }
+
+    @Test
+    fun fridaPortPreferenceValidatesRangePersistsAndClassifiesCustomPort() {
+        val boolBacking = LinkedHashMap<String, Boolean>()
+        val intBacking = LinkedHashMap<String, Int>()
+        val store = object : BooleanPreferenceStore {
+            override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+                boolBacking[key] ?: defaultValue
+
+            override fun putBooleanSync(key: String, value: Boolean): Boolean {
+                boolBacking[key] = value
+                return true
+            }
+
+            override fun getInt(key: String, defaultValue: Int): Int =
+                intBacking[key] ?: defaultValue
+
+            override fun putIntSync(key: String, value: Int): Boolean {
+                intBacking[key] = value
+                return true
+            }
+        }
+        val prefs = AppPreferences(store)
+        assertEquals(27042, prefs.getFridaPort())
+        assertFalse(prefs.setFridaPort(0))
+        assertFalse(prefs.setFridaPort(70000))
+        assertTrue(prefs.setFridaPort(27099))
+        assertEquals(27099, prefs.getFridaPort())
+        assertEquals(27099, AppPreferences.parseValidPort(" 27099 "))
+        assertNull(AppPreferences.parseValidPort("0"))
+        assertNull(AppPreferences.parseValidPort("99999"))
+
+        val diag = com.fridascope.app.root.RootFridaServerManager.classifyDiagnostics(
+            com.fridascope.app.root.ServerProbeSnapshot(
+                rootGranted = true,
+                binaryExists = true,
+                binaryExecutable = true,
+                serverVersion = "17.32.1",
+                engineVersion = "17.32.1",
+                ssOutput = """LISTEN 0 128 127.0.0.1:27099 0.0.0.0:* users:(("frida-server",pid=9123,fd=5))""",
+                pgrepOutput = "9123\n",
+                pingSucceeded = true,
+                pingMessage = "ok:12",
+                port = 27099,
+            ),
+        )
+        assertEquals(com.fridascope.app.root.ServerHealthKind.RUNNING_LOOPBACK, diag.kind)
+        assertTrue(diag.headline.contains("127.0.0.1:27099"))
+    }
 }

@@ -50,6 +50,7 @@ data class ServerProbeSnapshot(
     val pgrepOutput: String = "",
     val pingSucceeded: Boolean = false,
     val pingMessage: String? = null,
+    val port: Int = RootFridaServerManager.FRIDA_PORT,
 )
 
 /**
@@ -98,6 +99,8 @@ class RootFridaServerManager(
          * all server health states.
          */
         fun classifyDiagnostics(probe: ServerProbeSnapshot): ServerDiagnostics {
+            val targetPort = probe.port.coerceIn(1, 65535)
+            val bindAddress = "127.0.0.1:$targetPort"
             val normEngineVer = normalizeVersion(probe.engineVersion)
             val normServerVer = normalizeVersion(probe.serverVersion)
             val fridaPids = parsePgrepPids(probe.pgrepOutput)
@@ -137,7 +140,7 @@ class RootFridaServerManager(
                 return ServerDiagnostics(
                     kind = ServerHealthKind.BINARY_MISSING,
                     headline = "frida-server not executable",
-                    detail = "$FRIDA_SERVER_PATH exists without execute permission. Tap Start to chmod 755 and launch on $LOOPBACK_BIND_ADDRESS.",
+                    detail = "$FRIDA_SERVER_PATH exists without execute permission. Tap Start to chmod 755 and launch on $bindAddress.",
                     engineVersion = normEngineVer,
                     canStart = true,
                     canStop = false,
@@ -157,7 +160,7 @@ class RootFridaServerManager(
                 )
             }
 
-            val listeners = parsePortListeners(probe.ssOutput)
+            val listeners = parsePortListeners(probe.ssOutput, targetPort)
             val foreignListener = listeners.firstOrNull { !isFridaOwned(it, fridaPids) }
             if (foreignListener != null) {
                 val ownerLabel = buildString {
@@ -166,7 +169,7 @@ class RootFridaServerManager(
                 }
                 return ServerDiagnostics(
                     kind = ServerHealthKind.PORT_CONFLICT,
-                    headline = "Port $FRIDA_PORT conflict",
+                    headline = "Port $targetPort conflict",
                     detail = "Another process $ownerLabel owns ${foreignListener.localAddress}. Stop it before launching frida-server.",
                     serverVersion = normServerVer,
                     engineVersion = normEngineVer,
@@ -204,7 +207,7 @@ class RootFridaServerManager(
                 }
                 return ServerDiagnostics(
                     kind = ServerHealthKind.RUNNING_LOOPBACK,
-                    headline = "Running on $LOOPBACK_BIND_ADDRESS",
+                    headline = "Running on $bindAddress",
                     detail = detail,
                     serverVersion = normServerVer,
                     engineVersion = normEngineVer,
@@ -221,7 +224,7 @@ class RootFridaServerManager(
                 return ServerDiagnostics(
                     kind = ServerHealthKind.ERROR,
                     headline = "Loopback ping failed",
-                    detail = "frida-server is running${resolvedPid?.let { " (PID $it)" }.orEmpty()} but $LOOPBACK_BIND_ADDRESS did not respond$errSuffix. Check SELinux or restart.",
+                    detail = "frida-server is running${resolvedPid?.let { " (PID $it)" }.orEmpty()} but $bindAddress did not respond$errSuffix. Check SELinux or restart.",
                     serverVersion = normServerVer,
                     engineVersion = normEngineVer,
                     runningPid = resolvedPid,
@@ -233,7 +236,7 @@ class RootFridaServerManager(
             return ServerDiagnostics(
                 kind = ServerHealthKind.STOPPED,
                 headline = "frida-server stopped",
-                detail = "Ready to launch frida-server ${normServerVer ?: ""} strictly on $LOOPBACK_BIND_ADDRESS.".replace("  ", " "),
+                detail = "Ready to launch frida-server ${normServerVer ?: ""} strictly on $bindAddress.".replace("  ", " "),
                 serverVersion = normServerVer,
                 engineVersion = normEngineVer,
                 runningPid = null,
@@ -264,19 +267,23 @@ class RootFridaServerManager(
             val pid: Int?,
         )
 
-        internal fun parsePortListeners(ssOutput: String): List<PortListener> {
+        internal fun parsePortListeners(
+            ssOutput: String,
+            targetPort: Int = FRIDA_PORT,
+        ): List<PortListener> {
+            val portRegex = if (targetPort == FRIDA_PORT) PORT_TOKEN_REGEX else Regex("""^(\S+):$targetPort$""")
             val result = mutableListOf<PortListener>()
             for (rawLine in ssOutput.lineSequence()) {
                 val line = rawLine.trim()
-                if (line.isEmpty() || !line.contains(":$FRIDA_PORT")) continue
+                if (line.isEmpty() || !line.contains(":$targetPort")) continue
 
                 val tokens = line.split(Regex("\\s+"))
                 val localToken = tokens.firstOrNull { token ->
-                    val match = PORT_TOKEN_REGEX.matchEntire(token)
+                    val match = portRegex.matchEntire(token)
                     match != null && !token.endsWith(":*")
                 } ?: continue
 
-                val host = PORT_TOKEN_REGEX.matchEntire(localToken)?.groupValues?.getOrNull(1) ?: continue
+                val host = portRegex.matchEntire(localToken)?.groupValues?.getOrNull(1) ?: continue
                 val isLoopback = host.lowercase() in LOOPBACK_HOSTS
 
                 val ssMatch = SS_USERS_REGEX.find(line)
@@ -317,7 +324,9 @@ class RootFridaServerManager(
         }
     }
 
-    suspend fun diagnose(): ServerDiagnostics = withContext(Dispatchers.IO) {
+    suspend fun diagnose(port: Int = FRIDA_PORT): ServerDiagnostics = withContext(Dispatchers.IO) {
+        val targetPort = port.coerceIn(1, 65535)
+        val bindAddress = "127.0.0.1:$targetPort"
         val engineVersion = engine.fridaVersion().getOrNull()?.trim()
 
         val idResult = runRootCommand("id")
@@ -337,6 +346,7 @@ class RootFridaServerManager(
                     rootGranted = false,
                     rootError = rootErr,
                     engineVersion = engineVersion,
+                    port = targetPort,
                 )
             )
         }
@@ -364,12 +374,12 @@ class RootFridaServerManager(
         val serverVersion = if (binaryExecutable) binLines.drop(1).firstOrNull() else null
 
         val procCheck = runRootCommand(
-            "echo $SS_MARKER; (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep $FRIDA_PORT || true; " +
+            "echo $SS_MARKER; (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep $targetPort || true; " +
                 "echo $PGREP_MARKER; $PGREP_FRIDA_CMD"
         )
         val (ssOut, pgrepOut) = splitProbeSections(procCheck.stdout)
 
-        val pingResult = engine.pingServer(LOOPBACK_BIND_ADDRESS)
+        val pingResult = engine.pingServer(bindAddress)
         val pingSucceeded = pingResult.isSuccess
         val pingMsg = pingResult.fold(
             onSuccess = { it },
@@ -387,14 +397,17 @@ class RootFridaServerManager(
                 pgrepOutput = pgrepOut,
                 pingSucceeded = pingSucceeded,
                 pingMessage = pingMsg,
+                port = targetPort,
             )
         )
     }
 
-    suspend fun startLoopbackServer(): ServerDiagnostics = withContext(Dispatchers.IO) {
-        logger.info(TAG, "Starting frida-server strictly on $LOOPBACK_BIND_ADDRESS")
+    suspend fun startLoopbackServer(port: Int = FRIDA_PORT): ServerDiagnostics = withContext(Dispatchers.IO) {
+        val targetPort = port.coerceIn(1, 65535)
+        val bindAddress = "127.0.0.1:$targetPort"
+        logger.info(TAG, "Starting frida-server strictly on $bindAddress")
         val launchCmd = "chmod 755 $FRIDA_SERVER_PATH && " +
-            "nohup $FRIDA_SERVER_PATH -l $LOOPBACK_BIND_ADDRESS -D </dev/null >/dev/null 2>&1 &"
+            "nohup $FRIDA_SERVER_PATH -l $bindAddress -D </dev/null >/dev/null 2>&1 &"
         val launchResult = runRootCommand(launchCmd)
         if (launchResult.timedOut) {
             logger.warn(TAG, "frida-server start command timed out")
@@ -406,21 +419,21 @@ class RootFridaServerManager(
         // Wait briefly for loopback socket readiness before running full diagnostics.
         repeat(8) {
             delay(300L)
-            if (engine.pingServer(LOOPBACK_BIND_ADDRESS).isSuccess) {
-                return@withContext diagnose()
+            if (engine.pingServer(bindAddress).isSuccess) {
+                return@withContext diagnose(targetPort)
             }
         }
-        diagnose()
+        diagnose(targetPort)
     }
 
-    suspend fun stopServer(): ServerDiagnostics = withContext(Dispatchers.IO) {
+    suspend fun stopServer(port: Int = FRIDA_PORT): ServerDiagnostics = withContext(Dispatchers.IO) {
         logger.info(TAG, "Stopping frida-server via pkill")
         val stopResult = runRootCommand(PKILL_FRIDA_CMD)
         if (stopResult.timedOut) {
             logger.warn(TAG, "frida-server stop command timed out")
         }
         delay(450L)
-        diagnose()
+        diagnose(port)
     }
 
     private fun splitProbeSections(output: String): Pair<String, String> {

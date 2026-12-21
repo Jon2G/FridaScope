@@ -593,7 +593,7 @@ private fun FridaServerDiagnosticsCard(
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        val headline = actionInProgress ?: diagnostics?.headline ?: "Checking 127.0.0.1:27042..."
+                        val headline = actionInProgress ?: diagnostics?.headline ?: fallbackStatus
                         val pidSuffix = if (diagnostics?.kind == ServerHealthKind.RUNNING_LOOPBACK) {
                             " · $activePidCount PIDs"
                         } else {

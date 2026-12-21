@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **HTTP request payload & response body capture:** Captures request/response headers, content-types, round-trip duration, and bodies across OkHttp3 (sync & async via `getResponseWithInterceptorChain` / `peekBody`) and `HttpURLConnection` (bounded tee streams), with 4 KB inline previews and local SQLite persistence (`fridascope_payloads.db`, up to 512 KB per body) for on-demand inspection and full-body JSON export.
+- **Category-aware Event Detail screen (`:app`):** Full-screen `EventDetailScreen` with dedicated tabs per category (`network`: Overview / Request / Response / Raw; `file`: Overview / Flags & Path / Raw; `crypto`: Overview / Parameters / Raw; `ipc`: Overview / Extras & Parcel / Raw; `location`: Overview / Parameters / Raw; `lifecycle`: Overview / Raw), Pretty/Raw JSON toggle, Copy actions, and **Show Full Body** loading from SQLite.
+- **Network body capture & custom port settings (`:app`, `:pc-cli`, `mcp-server`):** Added **Settings → Capture network bodies** (ON by default, mirrored via `--capture-network-bodies`/`--no-capture-network-bodies`, `--full-bodies`, and MCP `capture_network_bodies`) and **Settings → frida-server loopback port** (`127.0.0.1:<port>`, configurable `1..65535`).
+- **Tap-to-copy package ID:** Tapping the target app ID in the Live Report header copies it to the clipboard.
+
+### Changed
+- **Unmasked output:** Removed the secret masker (`SecretRedactor`) in favor of `TextBounds` key-aware length limits so headers, tokens, payloads, and bounded Java crypto `key_hex`/`iv_hex` are displayed verbatim during local debugging.
+
+### Fixed
+- **Early `/proc` masking & file log hygiene:** Armed `/proc` masking immediately at native startup (while exempting Frida's JS thread) to eliminate the startup race before `Java.perform()`, and excluded internal `/system/bin/__fs_absent__` redirects from `file` event logs.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

@@ -50,7 +50,12 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val _serverActionInProgress = MutableStateFlow<String?>(null)
     val serverActionInProgress: StateFlow<String?> = _serverActionInProgress.asStateFlow()
 
-    private val _serverStatus = MutableStateFlow("Checking 127.0.0.1:27042...")
+    private val _fridaPort = MutableStateFlow(appPreferences.getFridaPort())
+    val fridaPort: StateFlow<Int> = _fridaPort.asStateFlow()
+
+    private fun fridaAddress(): String = "127.0.0.1:${_fridaPort.value}"
+
+    private val _serverStatus = MutableStateFlow("Checking 127.0.0.1:${appPreferences.getFridaPort()}...")
     val serverStatus: StateFlow<String> = _serverStatus.asStateFlow()
 
     private val _serverHealthy = MutableStateFlow<Boolean?>(null)
@@ -166,7 +171,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     fun refreshRunningProcesses() {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = engine.listRunningProcesses()
+            val result = engine.listRunningProcesses(fridaAddress())
             result.onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)
             }
@@ -175,11 +180,12 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     fun checkServerHealth() {
         if (_serverActionInProgress.value != null) return
+        val port = _fridaPort.value
         viewModelScope.launch(Dispatchers.IO) {
             _serverActionInProgress.value = "Checking..."
-            _serverStatus.value = "Checking 127.0.0.1:27042..."
+            _serverStatus.value = "Checking 127.0.0.1:$port..."
             try {
-                val diagnostics = rootServerManager.diagnose()
+                val diagnostics = rootServerManager.diagnose(port)
                 applyServerDiagnostics(diagnostics)
             } finally {
                 _serverActionInProgress.value = null
@@ -189,11 +195,12 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     fun startFridaServer() {
         if (_serverActionInProgress.value != null) return
+        val port = _fridaPort.value
         viewModelScope.launch(Dispatchers.IO) {
             _serverActionInProgress.value = "Starting..."
-            _serverStatus.value = "Starting frida-server on 127.0.0.1:27042..."
+            _serverStatus.value = "Starting frida-server on 127.0.0.1:$port..."
             try {
-                val diagnostics = rootServerManager.startLoopbackServer()
+                val diagnostics = rootServerManager.startLoopbackServer(port)
                 applyServerDiagnostics(diagnostics)
             } finally {
                 _serverActionInProgress.value = null
@@ -203,6 +210,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     fun stopFridaServer() {
         if (_serverActionInProgress.value != null) return
+        val port = _fridaPort.value
         viewModelScope.launch(Dispatchers.IO) {
             _serverActionInProgress.value = "Stopping..."
             try {
@@ -215,7 +223,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     reloadSavedSessionsLocked()
                 }
                 _serverStatus.value = "Stopping frida-server..."
-                val diagnostics = rootServerManager.stopServer()
+                val diagnostics = rootServerManager.stopServer(port)
                 applyServerDiagnostics(diagnostics)
             } finally {
                 _serverActionInProgress.value = null
@@ -228,7 +236,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _serverStatus.value = diagnostics.detail
         _serverHealthy.value = diagnostics.kind == ServerHealthKind.RUNNING_LOOPBACK
         if (diagnostics.kind == ServerHealthKind.RUNNING_LOOPBACK) {
-            engine.listRunningProcesses().onSuccess { processes ->
+            engine.listRunningProcesses(fridaAddress()).onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)
             }
         } else {
@@ -296,6 +304,13 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _captureNetworkBodies.value = enabled
     }
 
+    fun setFridaPort(port: Int): Boolean {
+        if (!appPreferences.setFridaPort(port)) return false
+        _fridaPort.value = port
+        checkServerHealth()
+        return true
+    }
+
     fun openEventDetail(sessionId: String?, event: TraceEvent) {
         _selectedEventDetail.value = SelectedEventDetail(sessionId = sessionId, event = event)
     }
@@ -340,15 +355,17 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
         TraceForegroundService.start(app, pkg)
 
+        val addr = fridaAddress()
         viewModelScope.launch(Dispatchers.IO) {
             engine.startTrace(
                 packageName = pkg,
                 attachMode = mode,
                 profiles = profiles,
+                address = addr,
                 avoidRootDetection = avoidRoot,
                 captureNetworkBodies = captureBodies,
             )
-            engine.listRunningProcesses().onSuccess { processes ->
+            engine.listRunningProcesses(addr).onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)
             }
         }
