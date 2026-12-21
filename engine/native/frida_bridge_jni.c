@@ -440,6 +440,183 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativePingServer(
     return (*env)->NewStringUTF(env, summary);
 }
 
+static void append_json_escaped(GString *out, const char *str) {
+    g_string_append_c(out, '"');
+    if (str != NULL) {
+        for (const unsigned char *p = (const unsigned char *)str; *p != '\0'; p++) {
+            unsigned char c = *p;
+            switch (c) {
+                case '"':
+                    g_string_append(out, "\\\"");
+                    break;
+                case '\\':
+                    g_string_append(out, "\\\\");
+                    break;
+                case '\b':
+                    g_string_append(out, "\\b");
+                    break;
+                case '\f':
+                    g_string_append(out, "\\f");
+                    break;
+                case '\n':
+                    g_string_append(out, "\\n");
+                    break;
+                case '\r':
+                    g_string_append(out, "\\r");
+                    break;
+                case '\t':
+                    g_string_append(out, "\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        g_string_append_printf(out, "\\u%04x", (unsigned int)c);
+                    } else {
+                        g_string_append_c(out, (gchar)c);
+                    }
+                    break;
+            }
+        }
+    }
+    g_string_append_c(out, '"');
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_fridascope_engine_jni_FridaNativeBridge_nativeEnumerateRunningProcessesUtf8(
+    JNIEnv *env,
+    jobject thiz,
+    jstring j_address
+) {
+    (void)thiz;
+    pthread_once(&g_frida_init_once, init_frida_once);
+
+    if (j_address == NULL) {
+        throw_runtime_exception(env, "Remote address must not be null");
+        return NULL;
+    }
+    const char *address = (*env)->GetStringUTFChars(env, j_address, NULL);
+    if (address == NULL) {
+        throw_runtime_exception(env, "Failed to read remote address string");
+        return NULL;
+    }
+
+    GError *error = NULL;
+    FridaDeviceManager *manager = frida_device_manager_new();
+    FridaRemoteDeviceOptions *remote_opts = frida_remote_device_options_new();
+    FridaDevice *device = frida_device_manager_add_remote_device_sync(
+        manager,
+        address,
+        remote_opts,
+        NULL,
+        &error
+    );
+    g_clear_object(&remote_opts);
+
+    if (error != NULL || device == NULL) {
+        char buf[512];
+        snprintf(
+            buf,
+            sizeof(buf),
+            "Failed to connect to frida-server at %s: %s",
+            address,
+            error != NULL ? error->message : "unknown error"
+        );
+        g_clear_error(&error);
+        frida_device_manager_close_sync(manager, NULL, &error);
+        g_clear_error(&error);
+        frida_unref(manager);
+        (*env)->ReleaseStringUTFChars(env, j_address, address);
+        throw_runtime_exception(env, buf);
+        return NULL;
+    }
+
+    FridaProcessList *procs = frida_device_enumerate_processes_sync(device, NULL, NULL, &error);
+    if (error != NULL || procs == NULL) {
+        char buf[512];
+        snprintf(
+            buf,
+            sizeof(buf),
+            "Connected to %s but failed to enumerate processes: %s",
+            address,
+            error != NULL ? error->message : "unknown error"
+        );
+        g_clear_error(&error);
+        g_object_unref(device);
+        frida_device_manager_remove_remote_device_sync(manager, address, NULL, &error);
+        g_clear_error(&error);
+        frida_device_manager_close_sync(manager, NULL, &error);
+        g_clear_error(&error);
+        frida_unref(manager);
+        (*env)->ReleaseStringUTFChars(env, j_address, address);
+        throw_runtime_exception(env, buf);
+        return NULL;
+    }
+
+    /* Best-effort application enumeration to attach Android package identifiers by PID. */
+    GHashTable *pid_to_ident = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    GError *app_error = NULL;
+    FridaApplicationList *apps = frida_device_enumerate_applications_sync(device, NULL, NULL, &app_error);
+    if (app_error != NULL) {
+        g_clear_error(&app_error);
+    }
+    if (apps != NULL) {
+        gint app_count = frida_application_list_size(apps);
+        for (gint i = 0; i < app_count; i++) {
+            FridaApplication *app = frida_application_list_get(apps, i);
+            guint app_pid = frida_application_get_pid(app);
+            const gchar *ident = frida_application_get_identifier(app);
+            if (app_pid > 0 && ident != NULL && ident[0] != '\0') {
+                g_hash_table_replace(pid_to_ident, GUINT_TO_POINTER(app_pid), g_strdup(ident));
+            }
+            g_object_unref(app);
+        }
+        frida_unref(apps);
+    }
+
+    GString *json_out = g_string_sized_new(4096);
+    g_string_append_c(json_out, '[');
+    gint proc_count = frida_process_list_size(procs);
+    for (gint i = 0; i < proc_count; i++) {
+        FridaProcess *proc = frida_process_list_get(procs, i);
+        guint pid = frida_process_get_pid(proc);
+        const gchar *name = frida_process_get_name(proc);
+        const gchar *ident = (const gchar *)g_hash_table_lookup(pid_to_ident, GUINT_TO_POINTER(pid));
+
+        if (i > 0) {
+            g_string_append_c(json_out, ',');
+        }
+        g_string_append_printf(json_out, "{\"pid\":%u,\"name\":", pid);
+        append_json_escaped(json_out, name != NULL ? name : "");
+        if (ident != NULL && ident[0] != '\0') {
+            g_string_append(json_out, ",\"identifier\":");
+            append_json_escaped(json_out, ident);
+        }
+        g_string_append_c(json_out, '}');
+        g_object_unref(proc);
+    }
+    g_string_append_c(json_out, ']');
+
+    size_t len = json_out->len;
+    if (len > (size_t)INT32_MAX) {
+        len = (size_t)INT32_MAX;
+    }
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)len);
+    if (result != NULL && len > 0) {
+        (*env)->SetByteArrayRegion(env, result, 0, (jsize)len, (const jbyte *)json_out->str);
+    }
+
+    g_string_free(json_out, TRUE);
+    g_hash_table_unref(pid_to_ident);
+    frida_unref(procs);
+    g_object_unref(device);
+    frida_device_manager_remove_remote_device_sync(manager, address, NULL, &error);
+    g_clear_error(&error);
+    frida_device_manager_close_sync(manager, NULL, &error);
+    g_clear_error(&error);
+    frida_unref(manager);
+    (*env)->ReleaseStringUTFChars(env, j_address, address);
+    return result;
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
     JNIEnv *env,

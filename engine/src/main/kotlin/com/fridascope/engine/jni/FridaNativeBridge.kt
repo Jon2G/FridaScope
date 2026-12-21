@@ -52,6 +52,8 @@ object FridaNativeBridge {
 
     external fun nativePingServer(address: String): String
 
+    external fun nativeEnumerateRunningProcessesUtf8(address: String): ByteArray
+
     external fun nativeStartSession(
         address: String,
         packageName: String,

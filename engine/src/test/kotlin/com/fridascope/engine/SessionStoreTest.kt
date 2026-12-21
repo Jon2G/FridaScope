@@ -380,6 +380,52 @@ class SessionStoreTest {
         assertEquals(2, listed[1].eventCount)
     }
 
+    @Test
+    fun exportSessionJsonReturnsCanonicalRedactedJsonAndValidatesSessionId() = withTempDir { dir ->
+        val store = SessionStore(dir)
+        val fake = FakeTransport()
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { "// stub" },
+            nowIsoProvider = { "2026-12-21T06:00:00Z" },
+            sessionStore = store,
+            checkpointIntervalMs = 60_000L,
+        )
+
+        val sid = engine.startTrace("com.example.export", AttachMode.SPAWN, setOf(HookProfile.NETWORK, HookProfile.CRYPTO)).getOrThrow()
+        val cb = assertNotNull(fake.lastCallback)
+        cb.onScriptMessage(
+            """{"type":"send","payload":{"kind":"event","category":"crypto","api":"SecretKeySpec.<init>","args":{"algorithm":"AES","raw_key":"CANARY_EXPORT_KEY"}}}"""
+        )
+        engine.stopTrace()
+
+        val exported = assertNotNull(engine.exportSessionJson(sid))
+        assertFalse(exported.contains("CANARY_EXPORT_KEY"))
+        assertTrue(exported.contains(SecretRedactor.MARKER_CRYPTO_KEY))
+
+        val parsedObj = Json.parseToJsonElement(exported).jsonObject
+        assertEquals(
+            setOf(
+                "session_id",
+                "package",
+                "started_at",
+                "stopped_at",
+                "mode",
+                "profiles",
+                "events",
+                "summary",
+                "detections",
+                "dropped_events",
+            ),
+            parsedObj.keys,
+        )
+        assertEquals(store.sessionFile(sid).readText(Charsets.UTF_8), exported)
+        assertNull(engine.exportSessionJson("missing_session_id"))
+        assertFailsWith<IllegalArgumentException> {
+            engine.exportSessionJson("../traversal")
+        }
+    }
+
     private fun waitUntil(timeoutMs: Long, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {

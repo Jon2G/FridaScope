@@ -3,10 +3,12 @@ package com.fridascope.engine
 import com.fridascope.engine.aggregation.EventAggregator
 import com.fridascope.engine.detection.DetectionObserver
 import com.fridascope.engine.hooks.HookAssetLoader
+import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.SessionSummary
@@ -96,6 +98,19 @@ class TraceEngine(
 
     fun fridaVersion(): Result<String> = runCatching {
         transport.fridaVersion()
+    }
+
+    fun listRunningProcesses(address: String = DEFAULT_FRIDA_ADDRESS): Result<List<RunningProcessInfo>> = runCatching {
+        FridaNativeBridge.validateLoopbackAddress(address)
+        transport.enumerateRunningProcesses(address.trim()).map { proc ->
+            RunningProcessInfo(
+                pid = proc.pid,
+                name = SecretRedactor.redactAndTruncate(proc.name, maxLength = 128),
+                identifier = proc.identifier
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { SecretRedactor.redactAndTruncate(it, maxLength = 128) },
+            )
+        }
     }
 
     fun startTrace(
@@ -263,6 +278,9 @@ class TraceEngine(
 
     fun loadSavedSession(sessionId: String): SessionReport? =
         sessionStore?.loadSession(sessionId)
+
+    fun exportSessionJson(sessionId: String): String? =
+        sessionStore?.loadSession(sessionId)?.let { json.encodeToString(it) }
 
     private fun detachActiveResourcesLocked(): Pair<ActiveTransportSession?, ScheduledExecutorService?> =
         synchronized(lock) {

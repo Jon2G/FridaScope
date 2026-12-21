@@ -5,12 +5,14 @@ import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.redaction.RedactingLogger
 import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
+import com.fridascope.engine.transport.JniFridaTransport
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -27,9 +29,16 @@ class TraceEngineTest {
         var lastScriptSource: String? = null
         var lastCallback: NativeSessionCallback? = null
         var closedCount = 0
+        var processesToReturn: List<RunningProcessInfo> = emptyList()
+        var enumerateFailure: Throwable? = null
 
         override fun fridaVersion(): String = "17.32.1-test"
         override fun pingServer(address: String): String = "ok:42"
+        override fun enumerateRunningProcesses(address: String): List<RunningProcessInfo> {
+            lastAddress = address
+            enumerateFailure?.let { throw it }
+            return processesToReturn
+        }
 
         override fun startSession(
             address: String,
@@ -347,5 +356,51 @@ class TraceEngineTest {
         val state = engine.state.value
         assertEquals(2, state.events.size)
         assertEquals(3, state.droppedEvents)
+    }
+
+    @Test
+    fun listRunningProcessesRedactsPropagatesErrorsAndEnforcesLoopback() {
+        val fake = FakeTransport().apply {
+            processesToReturn = listOf(
+                RunningProcessInfo(pid = 1001, name = "com.fridascope.fixture", identifier = "com.fridascope.fixture"),
+                RunningProcessInfo(pid = 1002, name = "worker Authorization: Bearer CANARY_PROC_1", identifier = null),
+            )
+        }
+        val engine = TraceEngine(transport = fake, scriptLoader = { "// stub" })
+
+        val okResult = engine.listRunningProcesses("127.0.0.1:27042")
+        assertTrue(okResult.isSuccess)
+        val procs = okResult.getOrThrow()
+        assertEquals(2, procs.size)
+        assertEquals(1001, procs[0].pid)
+        assertEquals("com.fridascope.fixture", procs[0].identifier)
+        assertFalse(procs[1].name.contains("CANARY_PROC_1"))
+        assertTrue(procs[1].name.contains(SecretRedactor.MARKER_AUTHORIZATION))
+
+        // Failure propagation
+        fake.enumerateFailure = RuntimeException("frida-server unreachable")
+        val failResult = engine.listRunningProcesses("127.0.0.1:27042")
+        assertTrue(failResult.isFailure)
+        assertEquals("frida-server unreachable", failResult.exceptionOrNull()?.message)
+
+        // Loopback address enforcement at both TraceEngine and JniFridaTransport boundaries
+        fake.enumerateFailure = null
+        val nonLoopback = engine.listRunningProcesses("0.0.0.0:27042")
+        assertTrue(nonLoopback.isFailure)
+        assertTrue(nonLoopback.exceptionOrNull() is IllegalArgumentException)
+        assertFailsWith<IllegalArgumentException> {
+            JniFridaTransport().enumerateRunningProcesses("192.168.1.50:27042")
+        }
+
+        // Direct JSON parsing + UTF-8/redaction check for JniFridaTransport
+        val parsed = JniFridaTransport.parseAndRedactProcessesJson(
+            """[{"pid":42,"name":"App 🔥","identifier":"com.example.app"},{"pid":43,"name":"daemon token=CANARY_JSON_PROC"}]"""
+        )
+        assertEquals(2, parsed.size)
+        assertEquals("App 🔥", parsed[0].name)
+        assertEquals("com.example.app", parsed[0].identifier)
+        assertNull(parsed[1].identifier)
+        assertFalse(parsed[1].name.contains("CANARY_JSON_PROC"))
+        assertTrue(parsed[1].name.contains(SecretRedactor.MARKER_TOKEN))
     }
 }

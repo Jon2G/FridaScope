@@ -61,6 +61,13 @@ data class SessionMetadata(
     val filePath: String = "",
 )
 
+@Serializable
+data class RunningProcessInfo(
+    val pid: Int,
+    val name: String,
+    val identifier: String? = null,
+)
+
 enum class AttachMode {
     SPAWN,
     ATTACH,

@@ -1,0 +1,783 @@
+package com.fridascope.app.ui
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.fridascope.app.DEFAULT_MAX_RENDERED_ROWS
+import com.fridascope.app.FridaScopeViewModel
+import com.fridascope.app.filterAndCapEvents
+import com.fridascope.engine.model.DetectionRecord
+import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.TraceEvent
+import com.fridascope.engine.model.TraceStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+
+private val REPORT_CATEGORIES = listOf(
+    "network",
+    "file",
+    "crypto",
+    "ipc",
+    "location",
+    "lifecycle",
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LiveReportScreen(
+    vm: FridaScopeViewModel,
+    onBack: () -> Unit,
+) {
+    val engineState by vm.engineState.collectAsStateWithLifecycle()
+    val liveDisplay by vm.displayedLiveSnapshot.collectAsStateWithLifecycle()
+    val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
+    val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
+    val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
+    val reportFilter by vm.reportFilter.collectAsStateWithLifecycle()
+    val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
+    val viewingSaved by vm.viewingSavedSession.collectAsStateWithLifecycle()
+
+    var showSessionsSheet by remember { mutableStateOf(false) }
+    var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val sid = pendingExportSessionId
+        pendingExportSessionId = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val payload = vm.resolveExportJson(sid)
+            if (payload == null) {
+                snackbarHostState.showSnackbar("No canonical report available to export yet")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = payload.toByteArray(Charsets.UTF_8)
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: error("Unable to open output stream")
+                    val name = resolveDisplayName(context, uri) ?: "report.json"
+                    name to bytes.size
+                }
+            }
+            result.fold(
+                onSuccess = { (name, size) ->
+                    snackbarHostState.showSnackbar("Exported $name ($size bytes)")
+                },
+                onFailure = { err ->
+                    snackbarHostState.showSnackbar("Export failed: ${err.message ?: "I/O error"}")
+                },
+            )
+        }
+    }
+
+    val isViewingSaved = viewingSaved != null
+    val displayedEvents = viewingSaved?.events ?: liveDisplay.events
+    val displayedSummary = viewingSaved?.summary ?: liveDisplay.summary
+    val displayedDetections = viewingSaved?.detections ?: liveDisplay.detections
+    val displayedDropped = viewingSaved?.droppedEvents ?: liveDisplay.droppedEvents
+    val isActiveSession =
+        engineState.status == TraceStatus.RUNNING || engineState.status == TraceStatus.CONNECTING
+    val savedPkg = viewingSaved?.packageName
+    val targetPkg = when {
+        savedPkg != null -> savedPkg
+        isActiveSession && engineState.packageName.isNotBlank() -> engineState.packageName
+        else -> selectedPackage
+    }
+
+    val filteredResult = remember(displayedEvents, reportFilter) {
+        filterAndCapEvents(
+            events = displayedEvents,
+            filter = reportFilter,
+            maxRows = DEFAULT_MAX_RENDERED_ROWS,
+        )
+    }
+
+    val statusBadgeText = when {
+        isViewingSaved -> "SAVED"
+        reportFilter.paused -> "PAUSED"
+        else -> engineState.status.name
+    }
+    val statusBadgeColor = when {
+        isViewingSaved -> FridaColors.Secondary
+        reportFilter.paused -> FridaColors.Warning
+        engineState.status == TraceStatus.RUNNING -> FridaColors.Primary
+        engineState.status == TraceStatus.ERROR -> FridaColors.Danger
+        engineState.status == TraceStatus.CONNECTING -> FridaColors.Warning
+        else -> FridaColors.TextMuted
+    }
+
+    val isRunningOrConnecting = engineState.status == TraceStatus.RUNNING ||
+        engineState.status == TraceStatus.CONNECTING
+    val canExport = isViewingSaved || engineState.sessionId != null
+
+    val activeProfileLabels = remember(viewingSaved, engineState.profiles, selectedProfiles) {
+        val saved = viewingSaved
+        if (saved != null && saved.profiles.isNotEmpty()) {
+            saved.profiles.map { id ->
+                HookProfile.fromId(id)?.displayName ?: id
+            }
+        } else {
+            val active = engineState.profiles.ifEmpty { selectedProfiles }
+            HookProfile.entries.filter { it in active }.map { it.displayName }
+        }
+    }
+
+    Scaffold(
+        containerColor = FridaColors.Background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Top Bar: Back (Apps) + Target Package & Status Pill + Saved Sessions button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onBack,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to Apps",
+                    )
+                    Text("Apps", style = MaterialTheme.typography.labelMedium)
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = targetPkg.ifBlank { "(no package)" },
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            color = statusBadgeColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(4.dp),
+                            border = BorderStroke(1.dp, statusBadgeColor.copy(alpha = 0.65f)),
+                        ) {
+                            Text(
+                                text = statusBadgeText,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = statusBadgeColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                        Text(
+                            text = if (isViewingSaved) {
+                                viewingSaved?.sessionId?.take(8).orEmpty()
+                            } else {
+                                buildString {
+                                    append(selectedMode.name.lowercase(Locale.US))
+                                    engineState.pid?.let { append(" · pid $it") }
+                                }
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FridaColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        vm.refreshSavedSessions()
+                        showSessionsSheet = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text("Sessions", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            // Active profile badges
+            if (activeProfileLabels.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    activeProfileLabels.forEach { label ->
+                        Surface(
+                            color = FridaColors.SurfaceElevated,
+                            shape = RoundedCornerShape(5.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FridaColors.Secondary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Primary Controls Row: Start/Stop, Pause/Resume, Clear, Export JSON
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (isViewingSaved) {
+                    Button(
+                        onClick = { vm.exitSavedSession() },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1.2f),
+                    ) {
+                        Text("Back to Live", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                } else if (isRunningOrConnecting) {
+                    Button(
+                        onClick = { vm.stopTrace() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFD32F2F),
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Stop", maxLines = 1)
+                    }
+                } else {
+                    Button(
+                        onClick = { vm.startTrace() },
+                        enabled = selectedPackage.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Start", maxLines = 1)
+                    }
+                }
+
+                if (!isViewingSaved) {
+                    val canTogglePause = engineState.status == TraceStatus.RUNNING || reportFilter.paused
+                    OutlinedButton(
+                        onClick = { vm.togglePause() },
+                        enabled = canTogglePause,
+                        border = BorderStroke(
+                            1.dp,
+                            if (reportFilter.paused) FridaColors.Warning else FridaColors.SurfaceBorder,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (reportFilter.paused) "Resume" else "Pause",
+                            color = if (reportFilter.paused) FridaColors.Warning else FridaColors.TextPrimary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { vm.clearVisibleEvents() },
+                    enabled = displayedEvents.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(0.85f),
+                ) {
+                    Text("Clear", maxLines = 1)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        pendingExportSessionId = viewingSaved?.sessionId
+                        exportLauncher.launch(vm.suggestedExportFileName(viewingSaved?.sessionId))
+                    },
+                    enabled = canExport,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Export", maxLines = 1)
+                }
+            }
+
+            // Paused freeze notice + buffered new event count
+            if (!isViewingSaved && reportFilter.paused) {
+                Surface(
+                    color = FridaColors.PausedSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, FridaColors.Warning.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "UI Frozen · Engine still capturing",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FridaColors.Warning,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (liveDisplay.bufferedNewEvents > 0) {
+                            Surface(
+                                color = FridaColors.Warning.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = "+${liveDisplay.bufferedNewEvents} new",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FridaColors.Warning,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Error notice
+            if (!isViewingSaved) {
+                engineState.lastError?.let { err ->
+                    Surface(
+                        color = FridaColors.DangerSurface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, FridaColors.DangerBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Error: $err",
+                            color = Color(0xFFFF8A80),
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+            }
+
+            // Saved session path banner when stopped
+            val savedPath = engineState.persistedSessionPath
+            if (!isViewingSaved && engineState.status == TraceStatus.STOPPED && !savedPath.isNullOrBlank()) {
+                val savedFileName = File(savedPath).name
+                Surface(
+                    color = FridaColors.SuccessSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, FridaColors.Primary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Saved: $savedFileName",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FridaColors.Primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // Dedicated Detection Banner / Panel (prominent, verbatim, ZERO bypass buttons)
+            if (displayedDetections.isNotEmpty()) {
+                DetectionsBanner(detections = displayedDetections)
+            }
+
+            // Category filter chips (All + 6 categories)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = reportFilter.selectedCategories.isEmpty(),
+                    onClick = { vm.clearCategoryFilters() },
+                    label = { Text("All") },
+                )
+                REPORT_CATEGORIES.forEach { category ->
+                    val count = displayedSummary.byCategory[category]
+                    val label = if (count != null && count > 0) "$category ($count)" else category
+                    FilterChip(
+                        selected = category in reportFilter.selectedCategories,
+                        onClick = { vm.toggleCategoryFilter(category) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+
+            // Free-text filter input
+            OutlinedTextField(
+                value = reportFilter.searchQuery,
+                onValueChange = { vm.updateReportSearchQuery(it) },
+                placeholder = { Text("Filter by API, category, or args...") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = FridaColors.TextMuted,
+                    )
+                },
+                trailingIcon = {
+                    if (reportFilter.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { vm.updateReportSearchQuery("") }) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Clear filter text",
+                                tint = FridaColors.TextMuted,
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Metrics strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Events: ${filteredResult.visibleRows.size}/${filteredResult.totalMatchingCount} shown (${displayedEvents.size} total)",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FridaColors.Secondary,
+                )
+                Text(
+                    text = "dropped=$displayedDropped",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (displayedDropped > 0) FridaColors.Warning else FridaColors.TextMuted,
+                )
+            }
+
+            // Virtualized event stream (hard capped at 1,000 aggregated rows)
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (filteredResult.visibleRows.isEmpty()) {
+                    item(key = "empty_events") {
+                        Surface(
+                            color = FridaColors.Surface,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = when {
+                                    displayedEvents.isEmpty() && isRunningOrConnecting ->
+                                        "Listening for hooked API calls on $targetPkg..."
+                                    displayedEvents.isEmpty() ->
+                                        "Tap Start to begin tracing $targetPkg."
+                                    else ->
+                                        "No events match the active category/text filters (or view was cleared)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = FridaColors.TextMuted,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredResult.visibleRows,
+                        key = { idx, ev -> "$idx:${ev.category}:${ev.api}:${ev.t}" },
+                    ) { _, ev ->
+                        AggregatedEventCard(event = ev)
+                    }
+                }
+
+                if (filteredResult.overflowCount > 0) {
+                    item(key = "overflow_indicator") {
+                        Surface(
+                            color = FridaColors.PausedSurface,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, FridaColors.Warning.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "+${filteredResult.overflowCount} additional matching rows capped at $DEFAULT_MAX_RENDERED_ROWS — narrow filters or tap Export for complete canonical JSON",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FridaColors.Warning,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSessionsSheet) {
+        SavedSessionsSheet(
+            sessions = savedSessions,
+            activeViewedSessionId = viewingSaved?.sessionId,
+            onDismiss = { showSessionsSheet = false },
+            onRefresh = { vm.refreshSavedSessions() },
+            onOpenSession = { sessionId ->
+                showSessionsSheet = false
+                vm.openSavedSession(sessionId)
+            },
+            onExportSession = { sessionId ->
+                showSessionsSheet = false
+                pendingExportSessionId = sessionId
+                exportLauncher.launch(vm.suggestedExportFileName(sessionId))
+            },
+            onReturnToLive = {
+                showSessionsSheet = false
+                vm.exitSavedSession()
+            },
+        )
+    }
+}
+
+@Composable
+private fun DetectionsBanner(detections: List<DetectionRecord>) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = FridaColors.DangerSurface),
+        border = BorderStroke(1.dp, FridaColors.DangerBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Detections alert",
+                    tint = FridaColors.Danger,
+                )
+                Text(
+                    text = "Detections / Detach Signals (${detections.size})",
+                    color = Color(0xFFFF8A80),
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 140.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                detections.forEach { d ->
+                    val detailSuffix = if (d.detail.isNotBlank()) " ${d.detail}" else ""
+                    Text(
+                        text = "[${d.t}s] ${d.kind}: ${d.signal}$detailSuffix",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FridaColors.TextPrimary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AggregatedEventCard(event: TraceEvent) {
+    var expanded by remember { mutableStateOf(false) }
+    val catColor = categoryAccentColor(event.category)
+    val formattedArgs = remember(event.args) {
+        if (event.args.isEmpty()) {
+            ""
+        } else {
+            event.args.entries.joinToString(" | ") { (k, v) -> "$k=$v" }
+        }
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = FridaColors.Surface),
+        border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = formattedArgs.length > 90) { expanded = !expanded },
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.2fs", event.t),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FridaColors.TextMuted,
+                    )
+                    Surface(
+                        color = catColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = event.category,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = catColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                    Text(
+                        text = event.api,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FridaColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Surface(
+                    color = FridaColors.SurfaceElevated,
+                    shape = RoundedCornerShape(5.dp),
+                ) {
+                    Text(
+                        text = "x${event.count}",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FridaColors.Secondary,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            if (formattedArgs.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(5.dp))
+                Text(
+                    text = formattedArgs,
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FridaColors.TextPrimary,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .background(FridaColors.Background, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                        .fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+private fun resolveDisplayName(context: Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    }.getOrNull() ?: uri.lastPathSegment
+}
