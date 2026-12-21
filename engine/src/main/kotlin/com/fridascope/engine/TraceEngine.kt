@@ -7,8 +7,11 @@ import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
+import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.persistence.SessionStore
 import com.fridascope.engine.redaction.RedactingLogger
 import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
@@ -24,6 +27,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,6 +36,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
@@ -39,15 +45,18 @@ class TraceEngine(
     private val transport: FridaTransport = JniFridaTransport(),
     private val logger: RedactingLogger = RedactingLogger(),
     private val mode: String = "standalone",
-    private val scriptLoader: (HookProfile) -> String = HookAssetLoader::loadProfileScript,
+    private val scriptLoader: (Set<HookProfile>) -> String = { HookAssetLoader.loadProfilesScript(it) },
     private val clockNanos: () -> Long = System::nanoTime,
     private val nowIsoProvider: () -> String = {
         DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(Instant.now().atOffset(ZoneOffset.UTC))
     },
     maxUniqueRows: Int = EventAggregator.DEFAULT_MAX_UNIQUE_ROWS,
+    private val sessionStore: SessionStore? = null,
+    private val checkpointIntervalMs: Long = DEFAULT_CHECKPOINT_INTERVAL_MS,
 ) {
     companion object {
         const val DEFAULT_FRIDA_ADDRESS = "127.0.0.1:27042"
+        const val DEFAULT_CHECKPOINT_INTERVAL_MS = 5_000L
         private const val TAG = "FridaScopeEngine"
     }
 
@@ -60,16 +69,23 @@ class TraceEngine(
     private val aggregator = EventAggregator(maxUniqueRows = maxUniqueRows)
     private val detections = DetectionObserver()
     private val lock = Any()
+    private val persistLock = Any()
 
     private val _state = MutableStateFlow(EngineSnapshot())
     val state: StateFlow<EngineSnapshot> = _state.asStateFlow()
 
     private var activeSession: ActiveTransportSession? = null
+    private var checkpointExecutor: ScheduledExecutorService? = null
     private var currentSessionId: String? = null
     private var currentPackage: String = ""
     private var currentStartedAt: String = ""
+    private var currentStoppedAt: String? = null
     private var currentAttachMode: AttachMode = AttachMode.SPAWN
+    private var currentProfiles: Set<HookProfile> = HookProfile.ALL
     private var startedAtNanos: Long = 0L
+    private var dirtyVersion: Long = 0L
+    private var lastFlushedVersion: Long = -1L
+    private var lastPersistedSessionPath: String? = null
 
     @Volatile
     private var pendingDisposeAck: CountDownLatch? = null
@@ -85,7 +101,19 @@ class TraceEngine(
     fun startTrace(
         packageName: String,
         attachMode: AttachMode = AttachMode.SPAWN,
-        profile: HookProfile = HookProfile.BASIC,
+        profile: HookProfile,
+        address: String = DEFAULT_FRIDA_ADDRESS,
+    ): Result<String> = startTrace(
+        packageName = packageName,
+        attachMode = attachMode,
+        profiles = setOf(profile),
+        address = address,
+    )
+
+    fun startTrace(
+        packageName: String,
+        attachMode: AttachMode = AttachMode.SPAWN,
+        profiles: Set<HookProfile> = HookProfile.ALL,
         address: String = DEFAULT_FRIDA_ADDRESS,
     ): Result<String> {
         val trimmedPkg = packageName.trim()
@@ -93,8 +121,25 @@ class TraceEngine(
             return Result.failure(IllegalArgumentException("Target package name must not be blank"))
         }
 
-        val previousSession = detachActiveSessionLocked()
+        val effectiveProfiles = profiles.ifEmpty { HookProfile.ALL }
+
+        val (previousSession, previousExecutor) = detachActiveResourcesLocked()
+        shutdownExecutorSafely(previousExecutor)
         closeSessionSafely(previousSession)
+
+        val supersededToPersist: Pair<String, SessionReport>? = synchronized(lock) {
+            val prevSid = currentSessionId
+            if (prevSid != null && currentStoppedAt == null) {
+                currentStoppedAt = nowIsoProvider()
+                dirtyVersion += 1L
+                buildReportLocked()?.let { prevSid to it }
+            } else {
+                null
+            }
+        }
+        if (supersededToPersist != null) {
+            persistFinalReport(supersededToPersist.first, supersededToPersist.second)
+        }
 
         val sessionId = UUID.randomUUID().toString()
         val startedIso = nowIsoProvider()
@@ -102,8 +147,13 @@ class TraceEngine(
             currentSessionId = sessionId
             currentPackage = trimmedPkg
             currentStartedAt = startedIso
+            currentStoppedAt = null
             currentAttachMode = attachMode
+            currentProfiles = effectiveProfiles
             startedAtNanos = clockNanos()
+            dirtyVersion = 1L
+            lastFlushedVersion = 0L
+            lastPersistedSessionPath = null
             aggregator.clear()
             detections.clear()
 
@@ -112,11 +162,12 @@ class TraceEngine(
                 sessionId = sessionId,
                 packageName = trimmedPkg,
                 attachMode = attachMode,
+                profiles = effectiveProfiles,
             )
         }
 
         return runCatching {
-            val scriptSource = scriptLoader(profile)
+            val scriptSource = scriptLoader(effectiveProfiles)
             val callback = object : NativeSessionCallback {
                 override fun onScriptMessage(messageJson: String) {
                     handleFridaMessage(sessionId, messageJson)
@@ -141,6 +192,7 @@ class TraceEngine(
             synchronized(lock) {
                 if (currentSessionId == sessionId && _state.value.status == TraceStatus.CONNECTING) {
                     activeSession = session
+                    startCheckpointSchedulerLocked(sessionId)
                     logger.info(TAG, "Started session $sessionId for $trimmedPkg (pid=${session.pid}, mode=$attachMode)")
                     publishSnapshot(TraceStatus.RUNNING, pid = session.pid, error = null)
                 } else {
@@ -153,19 +205,42 @@ class TraceEngine(
             sessionId
         }.onFailure { err ->
             val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+            val executorToStop: ScheduledExecutorService?
             synchronized(lock) {
-                if (currentSessionId == sessionId) {
+                executorToStop = if (currentSessionId == sessionId) {
+                    val exec = checkpointExecutor
+                    checkpointExecutor = null
                     detections.recordStartError(elapsedSeconds(), safeErr)
                     logger.error(TAG, "Start trace failed for $trimmedPkg: $safeErr")
                     publishSnapshot(TraceStatus.ERROR, pid = null, error = safeErr)
+                    exec
+                } else {
+                    null
                 }
             }
+            shutdownExecutorSafely(executorToStop)
         }
     }
 
     fun stopTrace(): SessionReport? {
-        val toClose = detachActiveSessionLocked()
+        val (toClose, executorToStop) = detachActiveResourcesLocked()
+        shutdownExecutorSafely(executorToStop)
         closeSessionSafely(toClose)
+
+        val finalPair: Pair<String, SessionReport>? = synchronized(lock) {
+            val sid = currentSessionId ?: return null
+            if (currentStoppedAt == null) {
+                currentStoppedAt = nowIsoProvider()
+                dirtyVersion += 1L
+            }
+            val report = buildReportLocked() ?: return null
+            sid to report
+        }
+
+        if (finalPair != null) {
+            persistFinalReport(finalPair.first, finalPair.second)
+        }
+
         return synchronized(lock) {
             val report = buildReportLocked()
             if (currentSessionId != null) {
@@ -183,10 +258,99 @@ class TraceEngine(
         buildReportLocked()?.let { json.encodeToString(it) }
     }
 
-    private fun detachActiveSessionLocked(): ActiveTransportSession? = synchronized(lock) {
-        val session = activeSession
-        activeSession = null
-        session
+    fun listSavedSessions(): List<SessionMetadata> =
+        sessionStore?.listSessions().orEmpty()
+
+    fun loadSavedSession(sessionId: String): SessionReport? =
+        sessionStore?.loadSession(sessionId)
+
+    private fun detachActiveResourcesLocked(): Pair<ActiveTransportSession?, ScheduledExecutorService?> =
+        synchronized(lock) {
+            val session = activeSession
+            activeSession = null
+            val executor = checkpointExecutor
+            checkpointExecutor = null
+            session to executor
+        }
+
+    private fun startCheckpointSchedulerLocked(sessionId: String) {
+        if (sessionStore == null || checkpointIntervalMs <= 0L) return
+        val existing = checkpointExecutor
+        if (existing != null) {
+            checkpointExecutor = null
+            existing.shutdownNow()
+        }
+        val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "fridascope-checkpoint-$sessionId").apply {
+                isDaemon = true
+            }
+        }
+        checkpointExecutor = executor
+        executor.scheduleWithFixedDelay(
+            { flushCheckpointIfDirty(sessionId) },
+            checkpointIntervalMs,
+            checkpointIntervalMs,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun shutdownExecutorSafely(executor: ScheduledExecutorService?) {
+        if (executor == null) return
+        runCatching {
+            executor.shutdownNow()
+            executor.awaitTermination(500, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun flushCheckpointIfDirty(sessionId: String) {
+        val store = sessionStore ?: return
+        synchronized(persistLock) {
+            val toFlush: Pair<SessionReport, Long>? = synchronized(lock) {
+                if (currentSessionId != sessionId) return@synchronized null
+                if (currentStoppedAt != null) return@synchronized null
+                if (_state.value.status != TraceStatus.RUNNING) return@synchronized null
+                if (dirtyVersion == lastFlushedVersion) return@synchronized null
+                val report = buildReportLocked() ?: return@synchronized null
+                report to dirtyVersion
+            }
+            if (toFlush == null) return
+            val (report, version) = toFlush
+            val savedFile = runCatching { store.saveAtomic(report) }
+                .onFailure { err ->
+                    val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+                    logger.warn(TAG, "Checkpoint save failed for $sessionId: $safeErr")
+                }
+                .getOrNull() ?: return
+
+            synchronized(lock) {
+                if (currentSessionId == sessionId) {
+                    lastFlushedVersion = version
+                    lastPersistedSessionPath = savedFile.absolutePath
+                    if (_state.value.persistedSessionPath != savedFile.absolutePath) {
+                        _state.value = _state.value.copy(persistedSessionPath = savedFile.absolutePath)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistFinalReport(sessionId: String, report: SessionReport) {
+        val store = sessionStore ?: return
+        synchronized(persistLock) {
+            val savedFile = runCatching { store.saveAtomic(report) }
+                .onFailure { err ->
+                    val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+                    logger.error(TAG, "Final session save failed for $sessionId: $safeErr")
+                }
+                .getOrNull() ?: return
+
+            synchronized(lock) {
+                if (currentSessionId == sessionId) {
+                    lastPersistedSessionPath = savedFile.absolutePath
+                    lastFlushedVersion = dirtyVersion
+                }
+            }
+        }
     }
 
     private fun closeSessionSafely(session: ActiveTransportSession?) {
@@ -216,6 +380,7 @@ class TraceEngine(
                             ?: root["stack"]?.jsonPrimitive?.contentOrNull
                             ?: "Frida script runtime error"
                         detections.recordScriptError(elapsedSeconds(), desc)
+                        dirtyVersion += 1L
                         logger.warn(TAG, "Frida script error: $desc")
                     }
                     "log" -> {
@@ -234,11 +399,26 @@ class TraceEngine(
     private fun handleSendPayloadLocked(payload: JsonElement) {
         val obj = payload as? JsonObject ?: return
         when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
-            "event" -> ingestSingleEventLocked(obj)
+            "event" -> {
+                ingestSingleEventLocked(obj)
+                dirtyVersion += 1L
+            }
             "batch" -> {
                 val items = obj["events"]?.jsonArray ?: return
                 for (item in items) {
                     (item as? JsonObject)?.let { ingestSingleEventLocked(it) }
+                }
+                if (items.isNotEmpty()) {
+                    dirtyVersion += 1L
+                }
+            }
+            "dropped" -> {
+                val count = obj["count"]?.jsonPrimitive?.intOrNull
+                    ?: obj["count"]?.jsonPrimitive?.doubleOrNull?.toInt()
+                    ?: 0
+                if (count > 0) {
+                    aggregator.recordExternalDrops(count)
+                    dirtyVersion += 1L
                 }
             }
             "detection" -> {
@@ -246,6 +426,7 @@ class TraceEngine(
                 val signal = obj["signal"]?.jsonPrimitive?.contentOrNull ?: "unknown"
                 val detail = obj["detail"]?.jsonPrimitive?.contentOrNull ?: ""
                 detections.recordProbe(elapsedSeconds(), detKind, signal, detail)
+                dirtyVersion += 1L
             }
             "warning" -> {
                 val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "hook warning"
@@ -291,15 +472,35 @@ class TraceEngine(
 
     private fun handleSessionDetached(sessionId: String, reason: String, crashSummary: String) {
         val toClose: ActiveTransportSession?
+        val executorToStop: ScheduledExecutorService?
+        val finalReport: SessionReport?
         synchronized(lock) {
             if (currentSessionId != sessionId) return
             detections.recordDetach(elapsedSeconds(), reason, crashSummary)
+            if (currentStoppedAt == null) {
+                currentStoppedAt = nowIsoProvider()
+            }
+            dirtyVersion += 1L
             toClose = activeSession
             activeSession = null
+            executorToStop = checkpointExecutor
+            checkpointExecutor = null
             val safeReason = SecretRedactor.redactAndTruncate(reason, 128)
             logger.warn(TAG, "Session $sessionId detached: $safeReason")
+            finalReport = buildReportLocked()
             publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
         }
+
+        shutdownExecutorSafely(executorToStop)
+        if (finalReport != null) {
+            persistFinalReport(sessionId, finalReport)
+            synchronized(lock) {
+                if (currentSessionId == sessionId) {
+                    publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
+                }
+            }
+        }
+
         if (toClose != null) {
             // Release native handles off Frida's GLib callback thread to avoid signal re-entrancy.
             Thread({ runCatching { toClose.close() } }, "fridascope-native-cleanup").apply {
@@ -311,15 +512,20 @@ class TraceEngine(
 
     private fun buildReportLocked(): SessionReport? {
         val sid = currentSessionId ?: return null
+        val orderedProfiles = HookProfile.entries
+            .filter { it in currentProfiles }
+            .map { it.id }
         return SessionReport(
             sessionId = sid,
             packageName = currentPackage,
             startedAt = currentStartedAt,
+            stoppedAt = currentStoppedAt,
+            mode = mode,
+            profiles = orderedProfiles,
             events = aggregator.events(),
             summary = aggregator.summary(),
             detections = detections.snapshot(),
             droppedEvents = aggregator.droppedEvents(),
-            mode = mode,
         )
     }
 
@@ -338,12 +544,14 @@ class TraceEngine(
             packageName = currentPackage,
             pid = pid,
             attachMode = currentAttachMode,
+            profiles = currentProfiles,
             events = report?.events ?: emptyList(),
-            summary = report?.summary ?: com.fridascope.engine.model.SessionSummary(),
+            summary = report?.summary ?: SessionSummary(),
             detections = report?.detections ?: emptyList(),
             droppedEvents = report?.droppedEvents ?: 0,
             lastError = error,
             reportJson = serializedReport,
+            persistedSessionPath = lastPersistedSessionPath,
         )
     }
 

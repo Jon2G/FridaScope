@@ -2,6 +2,7 @@ package com.fridascope.engine.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.util.Locale
 
 @Serializable
 data class TraceEvent(
@@ -35,12 +36,29 @@ data class SessionReport(
     val packageName: String,
     @SerialName("started_at")
     val startedAt: String,
+    @SerialName("stopped_at")
+    val stoppedAt: String? = null,
+    val mode: String = "standalone",
+    val profiles: List<String> = emptyList(),
     val events: List<TraceEvent> = emptyList(),
     val summary: SessionSummary = SessionSummary(),
     val detections: List<DetectionRecord> = emptyList(),
     @SerialName("dropped_events")
     val droppedEvents: Int = 0,
+)
+
+@Serializable
+data class SessionMetadata(
+    val sessionId: String,
+    val packageName: String,
+    val startedAt: String,
+    val stoppedAt: String? = null,
     val mode: String = "standalone",
+    val profiles: List<String> = emptyList(),
+    val eventCount: Int = 0,
+    val detectionCount: Int = 0,
+    val droppedEvents: Int = 0,
+    val filePath: String = "",
 )
 
 enum class AttachMode {
@@ -48,8 +66,46 @@ enum class AttachMode {
     ATTACH,
 }
 
-enum class HookProfile(val id: String, val assetPath: String, val displayName: String) {
-    BASIC("basic", "hooks/basic.bundle.js", "Basic (Lifecycle + HttpURLConnection)"),
+enum class HookProfile(val id: String, val displayName: String) {
+    NETWORK("network", "Network"),
+    FILE("file", "File"),
+    CRYPTO("crypto", "Crypto"),
+    IPC("ipc", "IPC"),
+    LOCATION("location", "Location"),
+    LIFECYCLE("lifecycle", "Lifecycle"),
+    ;
+
+    companion object {
+        val ALL: Set<HookProfile> = entries.toSet()
+        val BASIC: Set<HookProfile> = setOf(LIFECYCLE, NETWORK)
+
+        fun fromId(id: String): HookProfile? {
+            val normalized = id.trim().lowercase(Locale.US)
+            return entries.firstOrNull { it.id == normalized }
+        }
+
+        fun parseCsv(csv: String): Set<HookProfile> {
+            val trimmed = csv.trim()
+            if (trimmed.isEmpty() || trimmed.equals("all", ignoreCase = true)) {
+                return ALL
+            }
+            val tokens = trimmed.split(',')
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) {
+                return ALL
+            }
+            val result = LinkedHashSet<HookProfile>()
+            for (token in tokens) {
+                when (token) {
+                    "all" -> return ALL
+                    "basic" -> result.addAll(BASIC)
+                    else -> fromId(token)?.let { result.add(it) }
+                }
+            }
+            return result
+        }
+    }
 }
 
 enum class TraceStatus {
@@ -66,10 +122,12 @@ data class EngineSnapshot(
     val packageName: String = "",
     val pid: Int? = null,
     val attachMode: AttachMode = AttachMode.SPAWN,
+    val profiles: Set<HookProfile> = HookProfile.ALL,
     val events: List<TraceEvent> = emptyList(),
     val summary: SessionSummary = SessionSummary(),
     val detections: List<DetectionRecord> = emptyList(),
     val droppedEvents: Int = 0,
     val lastError: String? = null,
     val reportJson: String? = null,
+    val persistedSessionPath: String? = null,
 )

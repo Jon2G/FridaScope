@@ -1,20 +1,23 @@
 package com.fridascope.app
 
+import android.app.Application
 import android.util.Log
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fridascope.engine.TraceEngine
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.persistence.SessionStore
 import com.fridascope.engine.redaction.RedactingLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
-class FridaScopeViewModel : ViewModel() {
     private val logger = RedactingLogger { level, tag, redactedMessage ->
         when (level) {
             "ERROR" -> Log.e(tag, redactedMessage)
@@ -23,7 +26,10 @@ class FridaScopeViewModel : ViewModel() {
         }
     }
 
+    private val sessionStore = SessionStore(File(application.filesDir, "sessions"))
+
     private val engine = TraceEngine(
+        sessionStore = sessionStore,
         logger = logger,
         mode = "standalone",
     )
@@ -39,12 +45,32 @@ class FridaScopeViewModel : ViewModel() {
     private val _selectedMode = MutableStateFlow(AttachMode.SPAWN)
     val selectedMode: StateFlow<AttachMode> = _selectedMode.asStateFlow()
 
+    private val _selectedProfiles = MutableStateFlow<Set<HookProfile>>(HookProfile.ALL)
+    val selectedProfiles: StateFlow<Set<HookProfile>> = _selectedProfiles.asStateFlow()
+
     fun selectPackage(packageName: String) {
         _selectedPackage.value = packageName.trim()
     }
 
     fun selectAttachMode(mode: AttachMode) {
         _selectedMode.value = mode
+    }
+
+    fun toggleProfile(profile: HookProfile) {
+        _selectedProfiles.update { current ->
+            val updated = if (profile in current) {
+                if (current.size <= 1) return@update current
+                current - profile
+            } else {
+                current + profile
+            }
+            orderedProfiles(updated)
+        }
+    }
+
+    fun selectProfiles(profiles: Set<HookProfile>) {
+        if (profiles.isEmpty()) return
+        _selectedProfiles.value = orderedProfiles(profiles)
     }
 
     fun checkServerHealth() {
@@ -62,11 +88,12 @@ class FridaScopeViewModel : ViewModel() {
     fun startTrace() {
         val pkg = _selectedPackage.value.trim()
         val mode = _selectedMode.value
+        val profiles = _selectedProfiles.value
         viewModelScope.launch(Dispatchers.IO) {
             engine.startTrace(
                 packageName = pkg,
                 attachMode = mode,
-                profile = HookProfile.BASIC,
+                profiles = profiles,
             )
         }
     }
@@ -75,9 +102,11 @@ class FridaScopeViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             val report = engine.stopTrace()
             if (report != null) {
+                val savedFile = engine.state.value.persistedSessionPath?.let { File(it).name }
+                val savedSuffix = if (savedFile != null) ", saved=$savedFile" else ""
                 logger.info(
                     "FridaScopeUI",
-                    "Stopped session ${report.sessionId}: ${report.events.size} unique events, ${report.detections.size} detections"
+                    "Stopped session ${report.sessionId}: ${report.events.size} unique events, ${report.detections.size} detections$savedSuffix"
                 )
             }
         }
@@ -91,4 +120,7 @@ class FridaScopeViewModel : ViewModel() {
         }
         super.onCleared()
     }
+
+    private fun orderedProfiles(profiles: Set<HookProfile>): Set<HookProfile> =
+        HookProfile.entries.filterTo(LinkedHashSet()) { it in profiles }
 }

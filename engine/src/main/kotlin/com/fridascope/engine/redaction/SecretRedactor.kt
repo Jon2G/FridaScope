@@ -15,6 +15,7 @@ object SecretRedactor {
     const val MARKER_COOKIE = "[REDACTED:COOKIE]"
     const val MARKER_TOKEN = "[REDACTED:TOKEN]"
     const val MARKER_SECRET = "[REDACTED:SECRET]"
+    const val MARKER_CRYPTO_KEY = "[REDACTED:CRYPTO_KEY]"
 
     private val authHeaderKeyRegex = Regex(
         pattern = """^(?:x-)?(?:proxy-)?authorization$""",
@@ -26,14 +27,43 @@ object SecretRedactor {
         option = RegexOption.IGNORE_CASE,
     )
 
+    private val cryptoKeyRegex = Regex(
+        pattern = """^(?:raw[-_]?key|key[-_]?bytes|secret[-_]?key|private[-_]?key|crypto[-_]?key|key[-_]?hex|key[-_]?b64|key[-_]?base64|key[-_]?material|iv(?:[-_]?(?:hex|b64|bytes))?|init[-_]?vector|initialization[-_]?vector|nonce(?:[-_]?(?:hex|b64|bytes))?|(?:aes|hmac|cipher|signing|encryption|decryption|mac|master|pbe)[-_]?key)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
     private val tokenLikeKeyRegex = Regex(
         pattern = """^(?:x-)?(?:api[-_]?key|auth(?:[-_]?key|[-_]?token)?|access[-_]?token|refresh[-_]?token|id[-_]?token|csrf[-_]?token|xsrf[-_]?token|session(?:[-_]?id|[-_]?token|[-_][a-z0-9_-]+)?|token|jwt|sig|signature|amz[-_]?security[-_]?token|bearer)$""",
         option = RegexOption.IGNORE_CASE,
     )
 
     private val secretLikeKeyRegex = Regex(
-        pattern = """^(?:x-)?(?:api[-_]?secret|client[-_]?secret|private[-_]?key|secret(?:[-_]?key|[-_]?token)?|password|passwd|pwd)$""",
+        pattern = """^(?:x-)?(?:api[-_]?secret|client[-_]?secret|secret(?:[-_]?token)?|password|passwd|pwd)$""",
         option = RegexOption.IGNORE_CASE,
+    )
+
+    private val pemCompletePrivateKeyRegex = Regex(
+        pattern = """(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----""",
+    )
+
+    private val pemUnterminatedPrivateKeyRegex = Regex(
+        pattern = """(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*""",
+    )
+
+    private val inlineHeaderRegex = Regex(
+        pattern = """(?m)(?<!["'])\b([A-Za-z][A-Za-z0-9_-]{1,63})\s*:\s*(?!\[REDACTED:)[^\r\n]+""",
+    )
+
+    private val lineKeyValueRegex = Regex(
+        pattern = """(?m)^([ \t]*)([A-Za-z0-9_.-]{1,128})(=)(?!\[REDACTED:)((?:(?!&[A-Za-z0-9_.-]+=)[^\r\n])+)""",
+    )
+
+    private val inlineKeyValueRegex = Regex(
+        pattern = """(^|[?&#\s,;{\[(])([A-Za-z0-9_.-]{1,128})(=)(?!\[REDACTED:)([^&#\s,;}\])"]+)""",
+    )
+
+    private val jsonFieldRegex = Regex(
+        pattern = """(")([A-Za-z0-9_.-]{1,128})("\s*:\s*")((?:\\.|[^"\r\n])*)("?)""",
     )
 
     private val bearerSchemeRegex = Regex(
@@ -48,32 +78,26 @@ object SecretRedactor {
         pattern = """\beyJ[A-Za-z0-9_-]{8,}\.\.\.""",
     )
 
-    private val inlineAuthHeaderRegex = Regex(
-        pattern = """(?im)\b((?:X-)?(?:Proxy-)?Authorization)\s*:\s*(?!\[REDACTED:)[^\r\n]+""",
+    private val descriptorKeyNames = setOf(
+        "header",
+        "header_name",
+        "name",
+        "key",
+        "extra_key",
+        "extra_name",
+        "pref_key",
     )
 
-    private val inlineCookieHeaderRegex = Regex(
-        pattern = """(?im)\b((?:Set-)?Cookie2?)\s*:\s*(?!\[REDACTED:)[^\r\n]+""",
+    private val valueKeyNames = setOf(
+        "value",
+        "header_value",
+        "extra_value",
+        "pref_value",
     )
-
-    private val inlineCustomAuthHeaderRegex = Regex(
-        pattern = """(?im)\b((?:X-)?(?:Api[-_]?Key|Api[-_]?Secret|Auth[-_]?Key|Auth[-_]?Token|Access[-_]?Token|Refresh[-_]?Token|Id[-_]?Token|Token|CSRF[-_]?Token|XSRF[-_]?Token|Session[-_][A-Za-z0-9_-]+|Amz[-_]?Security[-_]?Token))\s*:\s*(?!\[REDACTED:)[^\r\n]+""",
-    )
-
-    private val paramOrFormFieldRegex = Regex(
-        pattern = """(?i)(^|[?&#\s])((?:token|access_?token|refresh_?token|id_?token|api_?key|auth(?:_?token)?|session(?:_?id)?|secret|client_?secret|password|passwd|pwd|jwt|sig|signature)=)(?!\[REDACTED:)([^&#\s]+)""",
-    )
-
-    private val jsonCredentialFieldRegex = Regex(
-        pattern = """(?i)("(?:(?:x-)?(?:proxy-)?authorization|(?:set-)?cookie2?|token|access_?token|refresh_?token|id_?token|auth_?token|api_?key|api_?secret|secret|client_?secret|private_?key|password|passwd|pwd|jwt|session|session_?id|sig|signature)"\s*:\s*")((?:\\.|[^"\r\n])*)("?)""",
-    )
-
-    private val descriptorKeyNames = setOf("header", "header_name", "name", "key")
-    private val valueKeyNames = setOf("value", "header_value")
 
     /**
-     * Redacts an entire argument map. Inspects ALL descriptor keys (e.g., header/name/key)
-     * so paired {"header": "Authorization", "value": "..."} maps are always redacted.
+     * Redacts an entire argument map. Inspects ALL descriptor keys (e.g., header/name/key/extra_key)
+     * so paired {"header": "Authorization", "value": "..."} and Intent extra maps are always redacted.
      */
     fun redactArgs(
         rawArgs: Map<String, String>,
@@ -105,8 +129,8 @@ object SecretRedactor {
     }
 
     /**
-     * Redacts arbitrary text (URLs, header strings, form bodies, JSON, error messages, logs),
-     * truncates safely, and performs a post-truncation re-scan.
+     * Redacts arbitrary text (URLs, header strings, form bodies, Intent extras, native buffer
+     * previews, JSON, error messages, logs), truncates safely, and performs a post-truncation re-scan.
      */
     fun redactAndTruncate(
         raw: String,
@@ -129,39 +153,115 @@ object SecretRedactor {
     fun redactText(raw: String): String {
         if (raw.isEmpty()) return raw
         var out = raw
-        out = inlineAuthHeaderRegex.replace(out) { m -> "${m.groupValues[1]}: $MARKER_AUTHORIZATION" }
-        out = inlineCookieHeaderRegex.replace(out) { m -> "${m.groupValues[1]}: $MARKER_COOKIE" }
-        out = inlineCustomAuthHeaderRegex.replace(out) { m -> "${m.groupValues[1]}: $MARKER_TOKEN" }
-        out = bearerSchemeRegex.replace(out, MARKER_AUTHORIZATION)
-        out = jwtRegex.replace(out, MARKER_TOKEN)
-        out = truncatedJwtPrefixRegex.replace(out, "$MARKER_TOKEN...")
-        out = paramOrFormFieldRegex.replace(out) { m ->
-            "${m.groupValues[1]}${m.groupValues[2]}$MARKER_TOKEN"
+        out = pemCompletePrivateKeyRegex.replace(out, MARKER_CRYPTO_KEY)
+        out = pemUnterminatedPrivateKeyRegex.replace(out, MARKER_CRYPTO_KEY)
+        out = inlineHeaderRegex.replace(out) { m ->
+            val headerName = m.groupValues[1]
+            val marker = markerForKeyName(headerName)
+            if (marker != null) "$headerName: $marker" else m.value
         }
-        out = jsonCredentialFieldRegex.replace(out) { m ->
-            val currentVal = m.groupValues[2]
+        out = lineKeyValueRegex.replace(out) { m ->
+            val key = m.groupValues[2]
+            val marker = markerForKeyName(key)
+            if (marker != null) "${m.groupValues[1]}$key=$marker" else m.value
+        }
+        out = inlineKeyValueRegex.replace(out) { m ->
+            val key = m.groupValues[2]
+            val marker = markerForKeyName(key)
+            if (marker != null) "${m.groupValues[1]}$key=$marker" else m.value
+        }
+        out = jsonFieldRegex.replace(out) { m ->
+            val key = m.groupValues[2]
+            val currentVal = m.groupValues[4]
             if (currentVal.startsWith("[REDACTED:")) {
                 m.value
             } else {
-                val closingQuote = m.groupValues[3]
-                "${m.groupValues[1]}$MARKER_TOKEN$closingQuote"
+                val marker = markerForKeyName(key)
+                if (marker != null) {
+                    val closingQuote = m.groupValues[5]
+                    "${m.groupValues[1]}$key${m.groupValues[3]}$marker$closingQuote"
+                } else {
+                    m.value
+                }
             }
         }
+        out = bearerSchemeRegex.replace(out, MARKER_AUTHORIZATION)
+        out = jwtRegex.replace(out, MARKER_TOKEN)
+        out = truncatedJwtPrefixRegex.replace(out, "$MARKER_TOKEN...")
         return out
     }
 
     private fun markerForKeyName(rawKey: String): String? {
-        val normalized = rawKey.trim()
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) return null
+        val lowerOriginal = trimmed.lowercase(Locale.US)
+        markerForSingleKeyName(lowerOriginal)?.let { return it }
+        if ('.' in lowerOriginal) {
+            val tail = lowerOriginal.substringAfterLast('.')
+            if (tail.isNotEmpty() && tail != lowerOriginal) {
+                markerForSingleKeyName(tail)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun markerForSingleKeyName(normalized: String): String? {
         if (normalized.isEmpty()) return null
+
         if (authHeaderKeyRegex.matches(normalized)) return MARKER_AUTHORIZATION
         if (cookieHeaderKeyRegex.matches(normalized)) return MARKER_COOKIE
+        if (cryptoKeyRegex.matches(normalized)) return MARKER_CRYPTO_KEY
         if (secretLikeKeyRegex.matches(normalized)) return MARKER_SECRET
         if (tokenLikeKeyRegex.matches(normalized)) return MARKER_TOKEN
-        val lower = normalized.lowercase(Locale.US)
-        if (lower.endsWith("-token") || lower.endsWith("_token") || lower.endsWith("token") && lower.length > 5 && (lower.startsWith("auth") || lower.startsWith("access") || lower.startsWith("refresh") || lower.startsWith("id") || lower.startsWith("x-"))) {
+
+        if (normalized.endsWith("_key_bytes") ||
+            normalized.endsWith("-key-bytes") ||
+            normalized.endsWith("_raw_key") ||
+            normalized.endsWith("-raw-key") ||
+            normalized.endsWith("_secret_key") ||
+            normalized.endsWith("-secret-key") ||
+            normalized.endsWith("_private_key") ||
+            normalized.endsWith("-private-key") ||
+            normalized.endsWith("_crypto_key") ||
+            normalized.endsWith("-crypto-key")
+        ) {
+            return MARKER_CRYPTO_KEY
+        }
+        if (normalized.endsWith("-token") ||
+            normalized.endsWith("_token") ||
+            (normalized.endsWith("token") && normalized.length > 5 && (
+                normalized.startsWith("auth") ||
+                    normalized.startsWith("access") ||
+                    normalized.startsWith("refresh") ||
+                    normalized.startsWith("id") ||
+                    normalized.startsWith("bearer") ||
+                    normalized.startsWith("extra") ||
+                    normalized.startsWith("csrf") ||
+                    normalized.startsWith("xsrf") ||
+                    normalized.startsWith("session") ||
+                    normalized.startsWith("x-")
+                ))
+        ) {
             return MARKER_TOKEN
         }
-        if (lower.endsWith("-secret") || lower.endsWith("_secret")) {
+        if (normalized.endsWith("-api-key") ||
+            normalized.endsWith("_api_key") ||
+            normalized.endsWith("apikey") ||
+            normalized.endsWith("-auth-key") ||
+            normalized.endsWith("_auth_key") ||
+            normalized.endsWith("authkey") ||
+            normalized.startsWith("x-session-") ||
+            normalized.startsWith("x_session_")
+        ) {
+            return MARKER_TOKEN
+        }
+        if (normalized.endsWith("-secret") ||
+            normalized.endsWith("_secret") ||
+            (normalized.endsWith("secret") && normalized.length > 6) ||
+            normalized.endsWith("-password") ||
+            normalized.endsWith("_password") ||
+            (normalized.endsWith("password") && normalized.length > 8)
+        ) {
             return MARKER_SECRET
         }
         return null

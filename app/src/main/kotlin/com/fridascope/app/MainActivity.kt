@@ -6,6 +6,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,6 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -40,7 +45,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.fridascope.engine.model.AttachMode
+import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceStatus
+import java.io.File
+
+private const val MAX_RENDERED_EVENTS = 1000
 
 private val FridaDarkColors = darkColorScheme(
     primary = Color(0xFF00E676),
@@ -58,6 +67,7 @@ class MainActivity : ComponentActivity() {
         val allowIntentAutomation = BuildConfig.DEBUG
         val autoPkg = if (allowIntentAutomation) intent?.getStringExtra("target_package") else null
         val autoMode = if (allowIntentAutomation) intent?.getStringExtra("attach_mode") else null
+        val autoProfiles = if (allowIntentAutomation) intent?.getStringExtra("profiles") else null
         val autoStart = allowIntentAutomation && (intent?.getBooleanExtra("auto_start", false) ?: false)
 
         setContent {
@@ -69,6 +79,7 @@ class MainActivity : ComponentActivity() {
                     FridaScopeApp(
                         initialPackage = autoPkg,
                         initialMode = autoMode,
+                        initialProfiles = autoProfiles,
                         autoStart = autoStart,
                     )
                 }
@@ -81,12 +92,13 @@ class MainActivity : ComponentActivity() {
 private fun FridaScopeApp(
     initialPackage: String?,
     initialMode: String?,
+    initialProfiles: String?,
     autoStart: Boolean,
     vm: FridaScopeViewModel = viewModel(),
 ) {
     val navController = rememberNavController()
 
-    LaunchedEffect(initialPackage, initialMode, autoStart) {
+    LaunchedEffect(initialPackage, initialMode, initialProfiles, autoStart) {
         if (!initialPackage.isNullOrBlank()) {
             vm.selectPackage(initialPackage)
         }
@@ -94,6 +106,12 @@ private fun FridaScopeApp(
             vm.selectAttachMode(AttachMode.ATTACH)
         } else if (initialMode.equals("spawn", ignoreCase = true)) {
             vm.selectAttachMode(AttachMode.SPAWN)
+        }
+        if (!initialProfiles.isNullOrBlank()) {
+            val parsed = runCatching { HookProfile.parseCsv(initialProfiles) }.getOrNull()
+            if (!parsed.isNullOrEmpty()) {
+                vm.selectProfiles(parsed)
+            }
         }
         if (autoStart) {
             navController.navigate("live_report")
@@ -123,6 +141,7 @@ private fun FridaScopeApp(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppSelectorPlaceholderScreen(
     vm: FridaScopeViewModel,
@@ -130,11 +149,13 @@ private fun AppSelectorPlaceholderScreen(
 ) {
     val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
     val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
+    val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
     val serverStatus by vm.serverStatus.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -145,7 +166,7 @@ private fun AppSelectorPlaceholderScreen(
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "Phase 1 Shell — App Selector Placeholder",
+            text = "Rooted Standalone Companion — 6-Category Hook Profiles",
             style = MaterialTheme.typography.bodyMedium,
             color = Color(0xFF9FB0C3),
         )
@@ -171,6 +192,12 @@ private fun AppSelectorPlaceholderScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
+        Text(
+            text = "Attach Mode",
+            style = MaterialTheme.typography.labelLarge,
+            color = Color(0xFF9FB0C3),
+        )
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = selectedMode == AttachMode.SPAWN,
@@ -184,9 +211,29 @@ private fun AppSelectorPlaceholderScreen(
             )
         }
 
+        Text(
+            text = "Hook Profiles (${selectedProfiles.size}/${HookProfile.entries.size})",
+            style = MaterialTheme.typography.labelLarge,
+            color = Color(0xFF9FB0C3),
+        )
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            HookProfile.entries.forEach { profile ->
+                FilterChip(
+                    selected = profile in selectedProfiles,
+                    onClick = { vm.toggleProfile(profile) },
+                    label = { Text(profile.displayName) },
+                )
+            }
+        }
+
         Button(
             onClick = onOpenLiveReport,
-            enabled = selectedPackage.isNotBlank(),
+            enabled = selectedPackage.isNotBlank() && selectedProfiles.isNotEmpty(),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Open Live Report")
@@ -194,6 +241,7 @@ private fun AppSelectorPlaceholderScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LiveReportStubScreen(
     vm: FridaScopeViewModel,
@@ -202,6 +250,14 @@ private fun LiveReportStubScreen(
     val state by vm.engineState.collectAsStateWithLifecycle()
     val selectedPackage by vm.selectedPackage.collectAsStateWithLifecycle()
     val selectedMode by vm.selectedMode.collectAsStateWithLifecycle()
+    val selectedProfiles by vm.selectedProfiles.collectAsStateWithLifecycle()
+
+    val activeProfiles = state.profiles.ifEmpty { selectedProfiles }
+    val visibleEvents = if (state.events.size > MAX_RENDERED_EVENTS) {
+        state.events.take(MAX_RENDERED_EVENTS)
+    } else {
+        state.events
+    }
 
     Column(
         modifier = Modifier
@@ -234,6 +290,27 @@ private fun LiveReportStubScreen(
             style = MaterialTheme.typography.titleMedium,
         )
 
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HookProfile.entries.filter { it in activeProfiles }.forEach { profile ->
+                Surface(
+                    color = Color(0xFF1A2530),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = profile.displayName,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = { vm.startTrace() },
@@ -259,6 +336,33 @@ private fun LiveReportStubScreen(
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
+
+        val savedPath = state.persistedSessionPath
+        if (state.status == TraceStatus.STOPPED && !savedPath.isNullOrBlank()) {
+            val savedFileName = File(savedPath).name
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF10231B)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Saved Session",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    Text(
+                        text = savedFileName,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
         }
 
         if (state.detections.isNotEmpty()) {
@@ -289,6 +393,18 @@ private fun LiveReportStubScreen(
             color = MaterialTheme.colorScheme.secondary,
         )
 
+        if (state.summary.byCategory.isNotEmpty()) {
+            val summaryText = state.summary.byCategory.entries
+                .sortedBy { it.key }
+                .joinToString(" · ") { (category, count) -> "$category:$count" }
+            Text(
+                text = summaryText,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF9FB0C3),
+            )
+        }
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -296,7 +412,7 @@ private fun LiveReportStubScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(
-                items = state.events,
+                items = visibleEvents,
                 key = { idx, ev -> "$idx:${ev.category}:${ev.api}:${ev.t}" },
             ) { _, ev ->
                 Card(
@@ -332,6 +448,17 @@ private fun LiveReportStubScreen(
                                 .fillMaxWidth(),
                         )
                     }
+                }
+            }
+            if (state.events.size > MAX_RENDERED_EVENTS) {
+                item(key = "overflow_indicator") {
+                    Text(
+                        text = "+${state.events.size - MAX_RENDERED_EVENTS} additional rows capped at $MAX_RENDERED_EVENTS",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9FB0C3),
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
                 }
             }
         }

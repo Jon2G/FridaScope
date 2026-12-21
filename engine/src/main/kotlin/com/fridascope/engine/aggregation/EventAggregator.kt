@@ -69,6 +69,14 @@ class EventAggregator(
     )
 
     @Synchronized
+    fun recordExternalDrops(count: Int) {
+        if (count > 0) {
+            val updated = droppedCount.toLong() + count.toLong()
+            droppedCount = updated.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
+    }
+
+    @Synchronized
     fun droppedEvents(): Int = droppedCount
 
     @Synchronized

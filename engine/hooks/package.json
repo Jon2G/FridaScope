@@ -4,7 +4,8 @@
   "private": true,
   "description": "Frida 17 self-contained JS hook profiles with bundled frida-java-bridge",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node --test test/hooks.test.mjs"
   },
   "dependencies": {
     "buffer": "^6.0.3",

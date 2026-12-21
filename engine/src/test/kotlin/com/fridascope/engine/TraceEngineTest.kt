@@ -1,5 +1,6 @@
 package com.fridascope.engine
 
+import com.fridascope.engine.hooks.HookAssetLoader
 import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
@@ -16,12 +17,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TraceEngineTest {
     private class FakeTransport : FridaTransport {
         var lastAttachMode: AttachMode? = null
         var lastAddress: String? = null
+        var lastScriptSource: String? = null
         var lastCallback: NativeSessionCallback? = null
         var closedCount = 0
 
@@ -37,6 +40,7 @@ class TraceEngineTest {
         ): ActiveTransportSession {
             lastAddress = address
             lastAttachMode = attachMode
+            lastScriptSource = scriptSource
             lastCallback = callback
             return object : ActiveTransportSession {
                 override val pid: Int = 12345
@@ -49,22 +53,51 @@ class TraceEngineTest {
     }
 
     @Test
+    fun hookProfileParsingAndConfigPreambleContract() {
+        assertEquals(6, HookProfile.ALL.size)
+        assertEquals(setOf(HookProfile.LIFECYCLE, HookProfile.NETWORK), HookProfile.BASIC)
+        assertEquals(HookProfile.CRYPTO, HookProfile.fromId("crypto"))
+        assertEquals(HookProfile.IPC, HookProfile.fromId(" IPC "))
+        assertNull(HookProfile.fromId("unknown"))
+
+        assertEquals(HookProfile.ALL, HookProfile.parseCsv(""))
+        assertEquals(HookProfile.ALL, HookProfile.parseCsv("   "))
+        assertEquals(HookProfile.ALL, HookProfile.parseCsv("all"))
+        assertEquals(HookProfile.ALL, HookProfile.parseCsv("ALL"))
+        assertEquals(setOf(HookProfile.NETWORK, HookProfile.CRYPTO), HookProfile.parseCsv("network, crypto"))
+        assertEquals(HookProfile.BASIC, HookProfile.parseCsv("basic"))
+
+        val preamble = HookAssetLoader.buildConfigPreamble(
+            profiles = setOf(HookProfile.CRYPTO, HookProfile.NETWORK),
+            noiseFilter = true,
+        )
+        assertEquals(
+            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\",\"crypto\"],\"noiseFilter\":true};\n",
+            preamble,
+        )
+    }
+
+    @Test
     fun aggregatesRepeatedEventsRedactsSecretsAndExportsCanonicalSchema() {
         val fake = FakeTransport()
         val logs = mutableListOf<String>()
         var fakeNanos = 1_000_000_000L
+        var nowTick = 0
+        val timestamps = listOf("2026-12-20T22:00:00Z", "2026-12-20T22:05:00Z")
         val engine = TraceEngine(
             transport = fake,
             logger = RedactingLogger { _, _, m -> logs.add(m) },
-            scriptLoader = { "// stub-script" },
+            scriptLoader = { profiles -> HookAssetLoader.buildConfigPreamble(profiles) + "// stub-script" },
             clockNanos = { fakeNanos },
-            nowIsoProvider = { "2026-12-20T22:00:00Z" },
+            nowIsoProvider = { timestamps[nowTick.coerceAtMost(timestamps.lastIndex)].also { nowTick++ } },
         )
 
         val result = engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.BASIC)
         assertTrue(result.isSuccess)
         assertEquals(AttachMode.SPAWN, fake.lastAttachMode)
         assertEquals(TraceStatus.RUNNING, engine.state.value.status)
+        assertEquals(HookProfile.BASIC, engine.state.value.profiles)
+        assertTrue(fake.lastScriptSource.orEmpty().contains(""""profiles":["network","lifecycle"]"""))
 
         val cb = assertNotNull(fake.lastCallback)
         repeat(5) {
@@ -110,6 +143,8 @@ class TraceEngineTest {
         assertEquals(1, fake.closedCount)
         assertEquals("com.fridascope.fixture", report.packageName)
         assertEquals("2026-12-20T22:00:00Z", report.startedAt)
+        assertEquals("2026-12-20T22:05:00Z", report.stoppedAt)
+        assertEquals(listOf("network", "lifecycle"), report.profiles)
         assertEquals(2, report.events.size)
 
         val netEvent = report.events.first { it.category == "network" }
@@ -127,7 +162,75 @@ class TraceEngineTest {
 
         val decoded = Json.decodeFromString<SessionReport>(exportedJson)
         assertEquals(report.sessionId, decoded.sessionId)
+        assertEquals(report.stoppedAt, decoded.stoppedAt)
+        assertEquals(report.profiles, decoded.profiles)
         assertEquals(report.events.size, decoded.events.size)
+    }
+
+    @Test
+    fun supportsSingleProfileConvenienceOverload() {
+        val fake = FakeTransport()
+        var loadedProfiles: Set<HookProfile>? = null
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { profiles ->
+                loadedProfiles = profiles
+                "// stub"
+            },
+        )
+
+        val res = engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.CRYPTO)
+        assertTrue(res.isSuccess)
+        assertEquals(setOf(HookProfile.CRYPTO), loadedProfiles)
+        assertEquals(setOf(HookProfile.CRYPTO), engine.state.value.profiles)
+        engine.stopTrace()
+    }
+
+    @Test
+    fun aggregatesJsSideDroppedEventsAndDetectionProbes() {
+        val fake = FakeTransport()
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { "// stub" },
+            maxUniqueRows = 2,
+        )
+
+        assertTrue(engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.ALL).isSuccess)
+        val cb = assertNotNull(fake.lastCallback)
+
+        // Trigger 1 engine-side row-cap drop (3 unique events with maxUniqueRows = 2)
+        for (i in 1..3) {
+            cb.onScriptMessage(
+                """{"type":"send","payload":{"kind":"event","category":"crypto","api":"Cipher.init","args":{"raw_key":"CANARY_RAW_KEY_$i","algorithm":"AES-$i"}}}"""
+            )
+        }
+
+        // JS-side rate limiter drop telemetry
+        cb.onScriptMessage("""{"type":"send","payload":{"kind":"dropped","count":17}}""")
+        cb.onScriptMessage("""{"type":"send","payload":{"kind":"dropped","count":5}}""")
+
+        // Read-only root-probe and frida-probe detection signals
+        cb.onScriptMessage(
+            """{"type":"send","payload":{"kind":"detection","detection_kind":"root-probe","signal":"File.exists","detail":"/system/xbin/su"}}"""
+        )
+        cb.onScriptMessage(
+            """{"type":"send","payload":{"kind":"detection","detection_kind":"frida-probe","signal":"openat","detail":"/proc/self/maps check Authorization: Bearer CANARY_DET"}}"""
+        )
+
+        val report = assertNotNull(engine.stopTrace())
+        assertEquals(2, report.events.size)
+        assertEquals(23, report.droppedEvents) // 1 row-cap + 17 + 5 JS-side drops
+        assertTrue(report.events.all { it.args["raw_key"] == SecretRedactor.MARKER_CRYPTO_KEY })
+
+        assertEquals(2, report.detections.size)
+        assertEquals("root-probe", report.detections[0].kind)
+        assertEquals("File.exists", report.detections[0].signal)
+        assertEquals("/system/xbin/su", report.detections[0].detail)
+
+        assertEquals("frida-probe", report.detections[1].kind)
+        assertEquals("openat", report.detections[1].signal)
+        assertFalse(report.detections[1].detail.contains("CANARY_DET"))
+        assertTrue(report.detections[1].detail.contains(SecretRedactor.MARKER_AUTHORIZATION))
     }
 
     @Test
