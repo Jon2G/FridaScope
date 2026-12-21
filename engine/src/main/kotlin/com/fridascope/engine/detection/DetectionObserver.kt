@@ -1,7 +1,7 @@
 package com.fridascope.engine.detection
 
 import com.fridascope.engine.model.DetectionRecord
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 
 /**
  * Records detach events, script errors, and read-only detection probes verbatim.
@@ -21,8 +21,8 @@ class DetectionObserver(
             DetectionRecord(
                 t = timestampSeconds,
                 kind = "session-detach",
-                signal = SecretRedactor.redactAndTruncate(reason, maxLength = 128),
-                detail = SecretRedactor.redactAndTruncate(crashSummary, maxLength = 256),
+                signal = TextBounds.truncate(reason, maxLength = 128),
+                detail = TextBounds.truncate(crashSummary, maxLength = 256),
             )
         )
     }
@@ -34,7 +34,7 @@ class DetectionObserver(
                 t = timestampSeconds,
                 kind = "session-start-error",
                 signal = "frida-start-error",
-                detail = SecretRedactor.redactAndTruncate(description, maxLength = 256),
+                detail = TextBounds.truncate(description, maxLength = 256),
             )
         )
     }
@@ -46,7 +46,7 @@ class DetectionObserver(
                 t = timestampSeconds,
                 kind = "script-error",
                 signal = "frida-script-error",
-                detail = SecretRedactor.redactAndTruncate(description, maxLength = 256),
+                detail = TextBounds.truncate(description, maxLength = 256),
             )
         )
     }
@@ -56,9 +56,9 @@ class DetectionObserver(
         addRecord(
             DetectionRecord(
                 t = timestampSeconds,
-                kind = SecretRedactor.redactAndTruncate(kind, maxLength = 64),
-                signal = SecretRedactor.redactAndTruncate(signal, maxLength = 128),
-                detail = SecretRedactor.redactAndTruncate(detail, maxLength = 256),
+                kind = TextBounds.truncate(kind, maxLength = 64),
+                signal = TextBounds.truncate(signal, maxLength = 128),
+                detail = TextBounds.truncate(detail, maxLength = 256),
             )
         )
     }

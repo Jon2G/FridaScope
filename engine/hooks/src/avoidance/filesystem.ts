@@ -17,13 +17,14 @@ import {
 import { isHiddenRootOrFridaPath } from "./paths";
 
 const MAX_PATH_READ_BYTES = 512;
+export const FAKE_MISSING_PATH = "/system/bin/__fs_absent__";
 
 // Module-scoped static allocation so Frida GC never reclaims the pointer while hooks are active.
 let fakeMissingPathPtr: NativePointer | null = null;
 
 export function getFakeMissingPathPtr(): NativePointer {
   if (fakeMissingPathPtr === null) {
-    fakeMissingPathPtr = Memory.allocUtf8String("/system/bin/__fs_absent__");
+    fakeMissingPathPtr = Memory.allocUtf8String(FAKE_MISSING_PATH);
   }
   return fakeMissingPathPtr;
 }

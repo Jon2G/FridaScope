@@ -6,7 +6,6 @@ import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.pccli.adb.AdbClient
@@ -246,17 +245,14 @@ class LocalControlServerTest {
             while (true) {
                 val evResp = httpGet("$base/traces/$sid/events?cursor=$cursor&limit=3")
                 assertEquals(200, evResp.statusCode())
-                assertTrue(
-                    ReportParityChecker.findCanaryLeaks(evResp.body(), canaries).isEmpty(),
-                    "Canary secret leaked in /events response!",
-                )
+                assertFalse(evResp.body().contains("[REDACTED:"))
                 val page = json.decodeFromString<LiveEventsResponse>(evResp.body())
                 assertEquals(sid, page.sessionId)
                 assertEquals("RUNNING", page.status)
                 assertEquals(cursor, page.cursor)
                 assertEquals(4, page.droppedEvents)
                 assertEquals(1, page.detections.size)
-                assertFalse(page.detections[0].detail.contains("CANARY_HTTP_DET_444"))
+                assertTrue(page.detections[0].detail.contains("CANARY_HTTP_DET_444"))
 
                 for (ev in page.events) {
                     collectedApis.add(ev.api to ev.args)
@@ -295,14 +291,11 @@ class LocalControlServerTest {
             assertEquals(3, stopped.summary.byCategory["file"])
             assertTrue(forwardRemoves.size > removesBeforeStop, "Expected ADB forward cleanup on stop")
 
-            // 8. GET /traces/{session_id}/report — exact canonical JSON with zero canary leaks
+            // 8. GET /traces/{session_id}/report — exact canonical JSON preserving unmasked headers/tokens
             val reportResp = httpGet("$base/traces/$sid/report")
             assertEquals(200, reportResp.statusCode())
             val rawReport = reportResp.body()
-            assertTrue(ReportParityChecker.findCanaryLeaks(rawReport, canaries).isEmpty())
-            assertTrue(rawReport.contains(SecretRedactor.MARKER_AUTHORIZATION))
-            assertTrue(rawReport.contains(SecretRedactor.MARKER_CRYPTO_KEY))
-            assertTrue(rawReport.contains(SecretRedactor.MARKER_COOKIE))
+            assertFalse(rawReport.contains("[REDACTED:"))
 
             val parsedReport = json.decodeFromString<SessionReport>(rawReport)
             assertEquals(sid, parsedReport.sessionId)

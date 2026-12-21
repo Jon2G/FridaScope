@@ -46,6 +46,7 @@ fun SettingsScreen(
     onOpenAbout: () -> Unit,
 ) {
     val avoidRootDetection by vm.avoidRootDetection.collectAsStateWithLifecycle()
+    val captureNetworkBodies by vm.captureNetworkBodies.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = FridaColors.Background,
@@ -174,6 +175,63 @@ fun SettingsScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // Capture network bodies toggle
+            Surface(
+                color = FridaColors.Surface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Capture network bodies",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = FridaColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (captureNetworkBodies) "Enabled (default)" else "Disabled (headers & URLs only)",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (captureNetworkBodies) FridaColors.Primary else FridaColors.TextMuted,
+                            )
+                        }
+                        Switch(
+                            checked = captureNetworkBodies,
+                            onCheckedChange = { vm.setCaptureNetworkBodies(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = FridaColors.Background,
+                                checkedTrackColor = FridaColors.Primary,
+                                uncheckedThumbColor = FridaColors.TextMuted,
+                                uncheckedTrackColor = FridaColors.SurfaceElevated,
+                            ),
+                        )
+                    }
+
+                    Text(
+                        text = "Capture HTTP request payloads and response bodies (4 KB inline preview; full text bodies up to 512 KB are saved in the local app database for on-demand viewing and export). Disable for very noisy apps. Applies to new trace sessions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FridaColors.TextMuted,
+                    )
                 }
             }
 

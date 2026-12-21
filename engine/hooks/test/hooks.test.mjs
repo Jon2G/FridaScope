@@ -889,3 +889,68 @@ test("regression: smaps VMA block filtering, mountinfo overlay/KSU, POSIX path n
   assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["toString"], undefined);
   assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["constructor"], undefined);
 });
+
+
+test("runtime network body helpers classify binary types and split >4KB bodies into body_blob + preview", async () => {
+  const blobs = [];
+  const { exports: rt, sandbox } = await loadTsModuleInVm("src/common/runtime.ts", {
+    send: (msg) => {
+      if (msg && msg.kind === "body_blob") blobs.push(msg);
+    },
+    recv: () => {},
+  });
+
+  // captureNetworkBodies defaults to true and respects explicit false
+  assert.equal(rt.readAgentConfig().captureNetworkBodies, true);
+  sandbox.__FRIDASCOPE_CONFIG__ = {
+    profiles: ["network"],
+    captureNetworkBodies: false,
+  };
+  assert.equal(rt.readAgentConfig().captureNetworkBodies, false);
+
+  // Media type classification
+  assert.equal(rt.isBinaryMediaType("image/png"), true);
+  assert.equal(rt.isBinaryMediaType("application/octet-stream"), true);
+  assert.equal(rt.isBinaryMediaType("application/pdf; charset=binary"), true);
+  assert.equal(rt.isBinaryMediaType("application/json; charset=utf-8"), false);
+  assert.equal(rt.isBinaryMediaType("text/plain"), false);
+
+  // Small text body stays inline with no blob
+  const smallText = '{"ok":true,"msg":"hello"}';
+  const smallBytes = rt.encodeUtf8Bytes(smallText);
+  const smallRes = rt.prepareCapturedBody(
+    smallBytes,
+    smallBytes.length,
+    "application/json",
+    "response"
+  );
+  assert.equal(smallRes.preview, smallText);
+  assert.equal(smallRes.truncated, false);
+  assert.equal(smallRes.bodyId, undefined);
+  assert.equal(blobs.length, 0);
+
+  // Binary bytes produce placeholder with no blob
+  const binBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x02]);
+  const binRes = rt.prepareCapturedBody(binBytes, 2048, "image/png", "response");
+  assert.equal(binRes.preview, "<binary: image/png, 2048 bytes>");
+  assert.equal(binRes.truncated, false);
+  assert.equal(blobs.length, 0);
+
+  // > 4 KB text body emits full body_blob and returns 4 KB preview + bodyId
+  const largeText = '{"data":"' + "A".repeat(6000) + '"}';
+  const largeBytes = rt.encodeUtf8Bytes(largeText);
+  const largeRes = rt.prepareCapturedBody(
+    largeBytes,
+    largeBytes.length,
+    "application/json; charset=utf-8",
+    "response"
+  );
+  assert.equal(largeRes.truncated, true);
+  assert.ok(largeRes.bodyId && /^[A-Za-z0-9_-]{1,64}$/.test(largeRes.bodyId));
+  assert.equal(largeRes.preview.length, rt.INLINE_BODY_PREVIEW_CHARS);
+  assert.ok(largeRes.preview.endsWith("..."));
+  assert.equal(blobs.length, 1);
+  assert.equal(blobs[0].body_id, largeRes.bodyId);
+  assert.equal(blobs[0].direction, "response");
+  assert.equal(blobs[0].text, largeText);
+});

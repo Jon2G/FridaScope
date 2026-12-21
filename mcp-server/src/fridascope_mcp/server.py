@@ -76,8 +76,8 @@ def create_mcp_server(
         name="fridascope",
         instructions=(
             "FridaScope authorized Android runtime tracer. All hooks, event aggregation, "
-            "and mandatory secret redaction execute inside the shared FridaScope engine "
-            "over loopback 127.0.0.1. Redaction cannot be disabled."
+            "and session persistence execute inside the shared FridaScope engine "
+            "over loopback 127.0.0.1."
         ),
         host=loopback_host,
         port=port,
@@ -111,12 +111,14 @@ def create_mcp_server(
         mode: Literal["spawn", "attach"] = "spawn",
         profiles: list[str] | None = None,
         avoid_root_detection: bool = False,
+        capture_network_bodies: bool = True,
     ) -> dict[str, Any]:
         """Start a runtime trace session for an authorized Android package over loopback Frida.
 
         Set avoid_root_detection=True to explicitly opt in to userspace root-detection
         avoidance hooks (Play Integrity and kernel-level checks are out of scope;
-        observed detections[] remain recorded verbatim).
+        observed detections[] remain recorded verbatim). Set capture_network_bodies=False
+        to skip capturing HTTP request/response bodies on noisy targets.
         """
         pkg = package.strip()
         if not pkg:
@@ -126,12 +128,14 @@ def create_mcp_server(
 
         resolved_profiles = _normalize_profiles(profiles)
         avoid_root = bool(avoid_root_detection)
+        capture_bodies = bool(capture_network_bodies)
         result = client.start_trace(
             package=pkg,
             device=device,
             mode=mode,
             profiles=resolved_profiles,
             avoid_root_detection=avoid_root,
+            capture_network_bodies=capture_bodies,
         )
         return {
             "session_id": result["session_id"],
@@ -139,11 +143,12 @@ def create_mcp_server(
             "status": result.get("status", "RUNNING"),
             "profiles": resolved_profiles,
             "avoid_root_detection": bool(result.get("avoid_root_detection", avoid_root)),
+            "capture_network_bodies": capture_bodies,
         }
 
     @mcp.tool()
     def stop_trace(session_id: str) -> dict[str, Any]:
-        """Cleanly detach hooks, finalize the session, and return its redacted summary."""
+        """Cleanly detach hooks, finalize the session, and return its summary."""
         sid = validate_session_id(session_id)
         return client.stop_trace(sid)
 
@@ -153,7 +158,7 @@ def create_mcp_server(
         cursor: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """Poll incremental redacted aggregated events using deterministic cursor pagination."""
+        """Poll incremental aggregated events using deterministic cursor pagination."""
         sid = validate_session_id(session_id)
         if cursor < 0:
             raise ValueError(f"Parameter 'cursor' must be >= 0, got {cursor}")
@@ -166,7 +171,7 @@ def create_mcp_server(
         format: Literal["json", "markdown"] = "json",
         max_events: int | None = None,
     ) -> dict[str, Any] | str:
-        """Fetch the canonical redacted session report as exact engine JSON or derived Markdown."""
+        """Fetch the canonical session report as exact engine JSON or derived Markdown."""
         sid = validate_session_id(session_id)
         if format not in ("json", "markdown"):
             raise ValueError(f"Invalid format {format!r}: expected 'json' or 'markdown'")
@@ -190,7 +195,7 @@ def create_mcp_server(
 
     @mcp.tool()
     def list_sessions() -> dict[str, Any]:
-        """List persisted redacted FridaScope trace sessions with summary metadata."""
+        """List persisted FridaScope trace sessions with summary metadata."""
         return client.list_sessions()
 
     return mcp

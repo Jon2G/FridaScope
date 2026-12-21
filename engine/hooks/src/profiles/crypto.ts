@@ -10,10 +10,30 @@ import {
   summarizeNativeBuffer,
 } from "../common/runtime";
 
-const REDACTED_CRYPTO_KEY = "[REDACTED:CRYPTO_KEY]";
+const MAX_KEY_HEX_BYTES = 64;
 const MAX_SANE_SSL_LEN = 16 * 1024 * 1024;
 const CRYPTO_MODULES = ["libcrypto.so", "libboringssl.so", "libconscrypt_jni.so"] as const;
 const SSL_MODULES = ["libssl.so", "libboringssl.so", "libconscrypt_jni.so"] as const;
+
+function javaBytesToHex(javaBytes: any, offset: number = 0, length?: number): string {
+  try {
+    if (javaBytes === null || javaBytes === undefined) return "";
+    const total = Number(javaBytes.length);
+    if (!Number.isFinite(total) || total <= 0) return "";
+    const safeOff = Math.max(0, Math.min(offset, total));
+    const reqLen = length === undefined ? total - safeOff : length;
+    const safeLen = Math.max(0, Math.min(reqLen, total - safeOff));
+    const limit = Math.min(safeLen, MAX_KEY_HEX_BYTES);
+    const parts: string[] = [];
+    for (let i = 0; i < limit; i++) {
+      parts.push((javaBytes[safeOff + i] & 0xff).toString(16).padStart(2, "0"));
+    }
+    const hex = parts.join("");
+    return safeLen > limit ? `${hex}... (${safeLen} bytes)` : hex;
+  } catch {
+    return "";
+  }
+}
 
 function opmodeLabel(opmode: number): string {
   switch (opmode) {
@@ -33,10 +53,11 @@ function opmodeLabel(opmode: number): string {
 function extractKeyMetadata(keyOrCert: any): {
   keyAlgorithm: string;
   keyBits: string;
+  keyHex: string;
 } {
   try {
     if (keyOrCert === null || keyOrCert === undefined) {
-      return { keyAlgorithm: "", keyBits: "unknown" };
+      return { keyAlgorithm: "", keyBits: "unknown", keyHex: "" };
     }
 
     let keyObj = keyOrCert;
@@ -45,7 +66,7 @@ function extractKeyMetadata(keyOrCert: any): {
       try {
         keyObj = keyObj.getPublicKey();
       } catch {
-        return { keyAlgorithm: "Certificate", keyBits: "unknown" };
+        return { keyAlgorithm: "Certificate", keyBits: "unknown", keyHex: "" };
       }
     }
 
@@ -59,12 +80,13 @@ function extractKeyMetadata(keyOrCert: any): {
     }
 
     let keyBits = "unknown";
+    let keyHex = "";
     try {
-      // Never read or serialize byte contents; inspect only array length for bit-length metadata.
       if (typeof keyObj.getEncoded === "function") {
         const encoded = keyObj.getEncoded();
         if (encoded !== null && encoded !== undefined && typeof encoded.length === "number") {
           keyBits = String(encoded.length * 8);
+          keyHex = javaBytesToHex(encoded);
         } else {
           // Hardware-backed AndroidKeyStore keys return null from getEncoded().
           keyBits = "keystore";
@@ -74,9 +96,9 @@ function extractKeyMetadata(keyOrCert: any): {
       keyBits = "unavailable";
     }
 
-    return { keyAlgorithm, keyBits };
+    return { keyAlgorithm, keyBits, keyHex };
   } catch {
-    return { keyAlgorithm: "", keyBits: "unknown" };
+    return { keyAlgorithm: "", keyBits: "unknown", keyHex: "" };
   }
 }
 
@@ -137,15 +159,16 @@ function installCipherHooks(): void {
               opmode: opmodeLabel(opmode),
               key_algorithm: keyMeta.keyAlgorithm,
               key_bits: keyMeta.keyBits,
-              key: REDACTED_CRYPTO_KEY,
             };
+            if (keyMeta.keyHex) {
+              eventArgs.key_hex = keyMeta.keyHex;
+            }
 
             const hasParamArg =
               argTypes.length >= 3 &&
               (argTypes[2].includes("AlgorithmParameterSpec") ||
                 argTypes[2].includes("AlgorithmParameters"));
             if (hasParamArg && callArgs[2] !== null && callArgs[2] !== undefined) {
-              eventArgs.iv = REDACTED_CRYPTO_KEY;
               try {
                 eventArgs.param_spec = safeStr(
                   callArgs[2].getClass().getSimpleName(),
@@ -153,6 +176,14 @@ function installCipherHooks(): void {
                 );
               } catch {
                 eventArgs.param_spec = "AlgorithmParameterSpec";
+              }
+              try {
+                if (typeof callArgs[2].getIV === "function") {
+                  const ivHex = javaBytesToHex(callArgs[2].getIV());
+                  if (ivHex) eventArgs.iv_hex = ivHex;
+                }
+              } catch {
+                // Optional IV getter.
               }
             }
 
@@ -260,24 +291,34 @@ function installSecretKeySpecHooks(): void {
           try {
             let byteLen = 0;
             let algorithm = "";
+            let keyHex = "";
             if (callArgs.length === 2) {
               const rawBytes = callArgs[0];
               if (rawBytes !== null && rawBytes !== undefined && typeof rawBytes.length === "number") {
                 byteLen = rawBytes.length;
+                keyHex = javaBytesToHex(rawBytes);
               }
               algorithm = safeStr(callArgs[1], 64);
             } else if (callArgs.length === 4) {
+              const rawBytes = callArgs[0];
+              const offArg = Number(callArgs[1]);
               const lenArg = Number(callArgs[2]);
               byteLen = Number.isFinite(lenArg) && lenArg >= 0 ? lenArg : 0;
+              if (rawBytes !== null && rawBytes !== undefined && byteLen > 0) {
+                keyHex = javaBytesToHex(rawBytes, Number.isFinite(offArg) ? offArg : 0, byteLen);
+              }
               algorithm = safeStr(callArgs[3], 64);
             }
 
-            emitEvent("crypto", "SecretKeySpec.<init>", {
+            const specArgs: Record<string, string> = {
               algorithm,
               key_bytes: String(byteLen),
               key_bits: String(byteLen * 8),
-              key: REDACTED_CRYPTO_KEY,
-            });
+            };
+            if (keyHex) {
+              specArgs.key_hex = keyHex;
+            }
+            emitEvent("crypto", "SecretKeySpec.<init>", specArgs);
           } catch {
             // Observe-only.
           }
@@ -321,14 +362,11 @@ export function installCryptoNativeHooks(): void {
           if (isDisposed()) return;
           try {
             if (!allowEvp()) return;
-            // (ctx, type, impl, key, iv [, enc]) — NEVER read raw key or IV bytes!
             const keyPtr = args[3];
             const ivPtr = args[4];
             const eventArgs: Record<string, string> = {
               has_key: String(!keyPtr.isNull()),
               has_iv: String(!ivPtr.isNull()),
-              key: REDACTED_CRYPTO_KEY,
-              iv: REDACTED_CRYPTO_KEY,
             };
             if (fnName === "EVP_CipherInit_ex") {
               const enc = args[5].toInt32();
@@ -367,7 +405,7 @@ export function installCryptoNativeHooks(): void {
             if (bufPtr.isNull() || num <= 0 || num > MAX_SANE_SSL_LEN) return;
             if (!allowSsl()) return;
 
-            const preview = summarizeNativeBuffer(bufPtr, num, 256, false);
+            const preview = summarizeNativeBuffer(bufPtr, num, 1024, false);
             emitEvent("crypto", "libssl.SSL_write", {
               ssl: safeStr(sslPtr, 32),
               len: String(num),
@@ -411,7 +449,7 @@ export function installCryptoNativeHooks(): void {
             const safeLen = Math.min(bytesRead, reqLen);
             if (!allowSsl()) return;
 
-            const preview = summarizeNativeBuffer(bufPtr, safeLen, 256, false);
+            const preview = summarizeNativeBuffer(bufPtr, safeLen, 1024, false);
             emitEvent("crypto", "libssl.SSL_read", {
               ssl: safeStr(this._ssl, 32),
               len: String(safeLen),

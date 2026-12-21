@@ -6,7 +6,7 @@ import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -25,6 +25,7 @@ class SessionStore(
     private val sessionsDir: File,
     val maxSessions: Int = DEFAULT_MAX_SESSIONS,
     val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+    private val onSessionPruned: ((String) -> Unit)? = null,
 ) {
     companion object {
         const val DEFAULT_MAX_SESSIONS: Int = 50
@@ -62,10 +63,10 @@ class SessionStore(
 
     fun saveAtomic(report: SessionReport): File {
         validateSessionId(report.sessionId)
-        val redacted = redactReport(report)
-        val encoded = json.encodeToString(redacted)
-        val targetFile = sessionFile(redacted.sessionId)
-        val tmpFile = File(sessionsDir, "${redacted.sessionId}.json.tmp")
+        val bounded = boundReport(report)
+        val encoded = json.encodeToString(bounded)
+        val targetFile = sessionFile(bounded.sessionId)
+        val tmpFile = File(sessionsDir, "${bounded.sessionId}.json.tmp")
 
         synchronized(writeLock) {
             Files.createDirectories(sessionsDir.toPath())
@@ -95,7 +96,7 @@ class SessionStore(
                 runCatching { Files.deleteIfExists(tmpFile.toPath()) }
                 throw err
             }
-            pruneToBoundsLocked(protectedSessionId = redacted.sessionId)
+            pruneToBoundsLocked(protectedSessionId = bounded.sessionId)
         }
         return targetFile
     }
@@ -249,6 +250,8 @@ class SessionStore(
                 count -= 1
                 totalBytes = (totalBytes - candidate.sizeBytes).coerceAtLeast(0L)
                 deleted += 1
+                val prunedSid = candidate.file.name.removeSuffix(".json")
+                runCatching { onSessionPruned?.invoke(prunedSid) }
             }
         }
         return deleted
@@ -272,26 +275,26 @@ class SessionStore(
         }
     }
 
-    private fun redactReport(report: SessionReport): SessionReport {
+    private fun boundReport(report: SessionReport): SessionReport {
         val safeEvents = report.events.map { event ->
             TraceEvent(
                 t = event.t,
-                category = SecretRedactor.redactAndTruncate(event.category, maxLength = 64),
-                api = SecretRedactor.redactAndTruncate(event.api, maxLength = 128),
-                args = SecretRedactor.redactArgs(event.args),
+                category = TextBounds.truncate(event.category, maxLength = 64),
+                api = TextBounds.truncate(event.api, maxLength = 128),
+                args = TextBounds.boundArgs(event.args),
                 count = event.count,
             )
         }
         val safeSummary = SessionSummary(
             byCategory = report.summary.byCategory,
-            hosts = report.summary.hosts.map { SecretRedactor.redactAndTruncate(it, maxLength = 256) },
+            hosts = report.summary.hosts.map { TextBounds.truncate(it, maxLength = 256) },
         )
         val safeDetections = report.detections.map { detection ->
             DetectionRecord(
                 t = detection.t,
-                kind = SecretRedactor.redactAndTruncate(detection.kind, maxLength = 64),
-                signal = SecretRedactor.redactAndTruncate(detection.signal, maxLength = 128),
-                detail = SecretRedactor.redactAndTruncate(detection.detail, maxLength = 256),
+                kind = TextBounds.truncate(detection.kind, maxLength = 64),
+                signal = TextBounds.truncate(detection.signal, maxLength = 128),
+                detail = TextBounds.truncate(detection.detail, maxLength = 256),
             )
         }
         return report.copy(

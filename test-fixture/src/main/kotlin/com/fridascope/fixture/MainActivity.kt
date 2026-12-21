@@ -149,18 +149,48 @@ class MainActivity : Activity() {
                     val client = socket.accept()
                     executor.execute {
                         client.use { c ->
-                            val reader = BufferedReader(InputStreamReader(c.getInputStream()))
+                            val input = c.getInputStream()
+                            val reader = BufferedReader(InputStreamReader(input))
+                            val requestLine = reader.readLine() ?: ""
+                            var contentLength = 0
                             while (true) {
                                 val line = reader.readLine() ?: break
                                 if (line.isEmpty()) break
+                                if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                                }
                             }
-                            val body = """{"status":"ok"}"""
+                            if (contentLength > 0 && contentLength <= 65536) {
+                                val buf = CharArray(contentLength)
+                                var readTotal = 0
+                                while (readTotal < contentLength) {
+                                    val n = reader.read(buf, readTotal, contentLength - readTotal)
+                                    if (n < 0) break
+                                    readTotal += n
+                                }
+                            }
+                            val isPayloadEcho = requestLine.contains("/api/payload-echo")
+                            val body = if (isPayloadEcho) {
+                                val pad = "x".repeat(5200)
+                                """{"status":"ok","endpoint":"payload-echo","refresh_token":"SMOKE_SECRET_REFRESH_9988","payload_pad":"$pad"}"""
+                            } else {
+                                """{"status":"ok"}"""
+                            }
+                            val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                            val extraHeaders = if (isPayloadEcho) {
+                                "Set-Cookie: sid=SMOKE_SECRET_RESP_COOKIE; HttpOnly\r\n"
+                            } else {
+                                ""
+                            }
                             val resp = "HTTP/1.1 200 OK\r\n" +
-                                "Content-Type: application/json\r\n" +
-                                "Content-Length: ${body.length}\r\n" +
-                                "Connection: close\r\n\r\n$body"
-                            c.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
-                            c.getOutputStream().flush()
+                                "Content-Type: application/json; charset=utf-8\r\n" +
+                                extraHeaders +
+                                "Content-Length: ${bodyBytes.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            val out = c.getOutputStream()
+                            out.write(resp.toByteArray(Charsets.UTF_8))
+                            out.write(bodyBytes)
+                            out.flush()
                         }
                     }
                 }
@@ -204,14 +234,17 @@ class MainActivity : Activity() {
                 statusView.text = "Running full 6-category + root probe fixture..."
             }
 
-            // 1. Network: synthetic HttpURLConnection requests with canary secrets & UTF-8 header.
+            // 1. Network: synthetic HttpURLConnection requests with canary secrets, JSON POST payload & >4KB response.
             val port = awaitLoopbackPort()
             var netOk = 0
             if (port != 0) {
-                for (i in 1..3) {
+                for (i in 1..2) {
                     if (sendSyntheticHttpRequest(port, "/api/fixture/$i")) {
                         netOk++
                     }
+                }
+                if (sendSyntheticPostJsonRequest(port, "/api/payload-echo")) {
+                    netOk++
                 }
             }
 
@@ -270,6 +303,32 @@ class MainActivity : Activity() {
                 setRequestProperty("Authorization", "Bearer SMOKE_SECRET")
                 setRequestProperty("Cookie", "sid=SMOKE_SECRET_COOKIE")
                 setRequestProperty("X-Note", "smoke-🔥-utf8")
+            }
+            val code = conn.responseCode
+            runCatching { conn.inputStream?.use { it.readBytes() } }
+            conn.disconnect()
+            code == 200
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun sendSyntheticPostJsonRequest(port: Int, path: String): Boolean {
+        return try {
+            val url = URL("http://127.0.0.1:$port$path")
+            val payload = """{"action":"checkout","user":"fixture","password":"SMOKE_SECRET_PASSWORD_77","access_token":"SMOKE_SECRET_BODY_TOKEN_88"}"""
+            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 2000
+                readTimeout = 2000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Authorization", "Bearer SMOKE_SECRET")
+            }
+            conn.outputStream.use { out ->
+                out.write(payloadBytes)
+                out.flush()
             }
             val code = conn.responseCode
             runCatching { conn.inputStream?.use { it.readBytes() } }

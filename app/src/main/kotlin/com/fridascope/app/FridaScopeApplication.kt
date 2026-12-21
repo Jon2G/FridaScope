@@ -2,9 +2,10 @@ package com.fridascope.app
 
 import android.app.Application
 import android.util.Log
+import com.fridascope.app.storage.SqlitePayloadStore
 import com.fridascope.engine.TraceEngine
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.RedactingLogger
+import com.fridascope.engine.text.EngineLogger
 import java.io.File
 
 /**
@@ -13,21 +14,31 @@ import java.io.File
  * and notification Stop actions cleanly.
  */
 class FridaScopeApplication : Application() {
-    val logger: RedactingLogger = RedactingLogger { level, tag, redactedMessage ->
+    val logger: EngineLogger = EngineLogger { level, tag, message ->
         when (level) {
-            "ERROR" -> Log.e(tag, redactedMessage)
-            "WARN" -> Log.w(tag, redactedMessage)
-            else -> Log.i(tag, redactedMessage)
+            "ERROR" -> Log.e(tag, message)
+            "WARN" -> Log.w(tag, message)
+            else -> Log.i(tag, message)
         }
     }
 
+    val payloadStore: SqlitePayloadStore by lazy {
+        SqlitePayloadStore(this)
+    }
+
     val sessionStore: SessionStore by lazy {
-        SessionStore(File(filesDir, "sessions"))
+        SessionStore(
+            sessionsDir = File(filesDir, "sessions"),
+            onSessionPruned = { prunedSessionId ->
+                runCatching { payloadStore.deleteSessionBodies(prunedSessionId) }
+            },
+        )
     }
 
     val traceEngine: TraceEngine by lazy {
         TraceEngine(
             sessionStore = sessionStore,
+            payloadStore = payloadStore,
             logger = logger,
             mode = "standalone",
         )

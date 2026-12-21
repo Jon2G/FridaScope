@@ -9,7 +9,6 @@ import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import kotlinx.serialization.json.Json
@@ -104,10 +103,9 @@ class SessionStoreTest {
         val tmpFiles = dir.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
         assertTrue(tmpFiles.isEmpty(), "Unexpected leftover .tmp files: $tmpFiles")
 
-        // Verify canonical JSON top-level keys and mandatory redaction on disk
+        // Verify canonical JSON top-level keys and unmasked values on disk
         val rawJson = savedFile.readText(Charsets.UTF_8)
-        assertFalse(rawJson.contains("CANARY_DIRECT_SAVE_KEY"))
-        assertTrue(rawJson.contains(SecretRedactor.MARKER_CRYPTO_KEY))
+        assertTrue(rawJson.contains("CANARY_DIRECT_SAVE_KEY"))
 
         val jsonObj = Json.parseToJsonElement(rawJson).jsonObject
         val expectedKeys = setOf(
@@ -136,7 +134,7 @@ class SessionStoreTest {
         assertEquals(4, loaded.droppedEvents)
         assertTrue(loaded.avoidRootDetection)
         assertEquals(1, loaded.detections.size)
-        assertEquals(SecretRedactor.MARKER_CRYPTO_KEY, loaded.events[0].args["raw_key"])
+        assertEquals("CANARY_DIRECT_SAVE_KEY", loaded.events[0].args["raw_key"])
     }
 
     @Test
@@ -384,13 +382,13 @@ class SessionStoreTest {
         val persisted = assertNotNull(engine.loadSavedSession(sessionId))
         assertEquals("2026-12-21T04:00:15Z", persisted.stoppedAt)
         assertEquals(1, persisted.events.size)
-        assertEquals(SecretRedactor.MARKER_TOKEN, persisted.events[0].args["extra_value"])
+        assertEquals("CANARY_CRASH_TOK", persisted.events[0].args["extra_value"])
         assertEquals(1, persisted.detections.size)
         assertEquals("session-detach", persisted.detections[0].kind)
         assertEquals("process-terminated", persisted.detections[0].signal)
 
         val rawJson = store.sessionFile(sessionId).readText(Charsets.UTF_8)
-        assertFalse(rawJson.contains("CANARY_CRASH_TOK"))
+        assertTrue(rawJson.contains("CANARY_CRASH_TOK"))
 
         val threadStopped = waitUntil(1_000L) {
             Thread.getAllStackTraces().keys.none { it.name == "fridascope-checkpoint-$sessionId" }
@@ -437,8 +435,7 @@ class SessionStoreTest {
         assertEquals(listOf("network"), persisted1.profiles)
         assertEquals(2, persisted1.events.size)
         val rawJson1 = store.sessionFile(session1Id).readText(Charsets.UTF_8)
-        assertFalse(rawJson1.contains("CANARY_SUPERSEDED_1"))
-        assertTrue(rawJson1.contains(SecretRedactor.MARKER_AUTHORIZATION))
+        assertTrue(rawJson1.contains("CANARY_SUPERSEDED_1"))
 
         val tmpFiles = dir.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
         assertTrue(tmpFiles.isEmpty(), "Unexpected leftover .tmp files after supersede: $tmpFiles")
@@ -484,8 +481,7 @@ class SessionStoreTest {
         engine.stopTrace()
 
         val exported = assertNotNull(engine.exportSessionJson(sid))
-        assertFalse(exported.contains("CANARY_EXPORT_KEY"))
-        assertTrue(exported.contains(SecretRedactor.MARKER_CRYPTO_KEY))
+        assertTrue(exported.contains("CANARY_EXPORT_KEY"))
 
         val parsedObj = Json.parseToJsonElement(exported).jsonObject
         assertEquals(

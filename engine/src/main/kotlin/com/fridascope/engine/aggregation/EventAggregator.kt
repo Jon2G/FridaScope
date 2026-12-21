@@ -2,7 +2,7 @@ package com.fridascope.engine.aggregation
 
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 import java.net.URI
 
 /**
@@ -11,10 +11,14 @@ import java.net.URI
 class EventAggregator(
     private val maxUniqueRows: Int = DEFAULT_MAX_UNIQUE_ROWS,
     private val maxTrackedHosts: Int = DEFAULT_MAX_TRACKED_HOSTS,
+    private val maxTotalArgBytes: Long = DEFAULT_MAX_TOTAL_ARG_BYTES,
 ) {
     companion object {
         const val DEFAULT_MAX_UNIQUE_ROWS = 1_000
         const val DEFAULT_MAX_TRACKED_HOSTS = 500
+        const val DEFAULT_MAX_TOTAL_ARG_BYTES = 8L * 1024L * 1024L
+        const val OMITTED_BODY_NOTICE = "[omitted: session inline body budget reached]"
+        private val TRIMMABLE_BODY_KEYS = setOf("request_body", "response_body")
     }
 
     private data class EventKey(
@@ -27,20 +31,28 @@ class EventAggregator(
     private val categoryTotals = LinkedHashMap<String, Int>()
     private val observedHosts = LinkedHashSet<String>()
     private var droppedCount = 0
+    private var totalArgBytes = 0L
 
     @Synchronized
     fun record(
         timestampSeconds: Double,
         category: String,
         api: String,
-        redactedArgs: Map<String, String>,
+        args: Map<String, String>,
     ) {
-        val key = EventKey(category, api, redactedArgs)
+        val rawSize = estimateArgBytes(args)
+        val boundedArgs = if (totalArgBytes + rawSize > maxTotalArgBytes) {
+            trimLargeBodies(args)
+        } else {
+            args
+        }
+
+        val key = EventKey(category, api, boundedArgs)
         val existing = entries[key]
         if (existing != null) {
             entries[key] = existing.copy(count = existing.count + 1)
             categoryTotals[category] = (categoryTotals[category] ?: 0) + 1
-            recordHostBounded(redactedArgs)
+            recordHostBounded(boundedArgs)
             return
         }
 
@@ -53,11 +65,12 @@ class EventAggregator(
             t = timestampSeconds,
             category = category,
             api = api,
-            args = redactedArgs,
+            args = boundedArgs,
             count = 1,
         )
+        totalArgBytes += estimateArgBytes(boundedArgs)
         categoryTotals[category] = (categoryTotals[category] ?: 0) + 1
-        recordHostBounded(redactedArgs)
+        recordHostBounded(boundedArgs)
     }
 
     @Synchronized
@@ -86,6 +99,29 @@ class EventAggregator(
         categoryTotals.clear()
         observedHosts.clear()
         droppedCount = 0
+        totalArgBytes = 0L
+    }
+
+    private fun estimateArgBytes(args: Map<String, String>): Long {
+        var bytes = 0L
+        for ((k, v) in args) {
+            bytes += k.length.toLong() + v.length.toLong()
+        }
+        return bytes
+    }
+
+    private fun trimLargeBodies(args: Map<String, String>): Map<String, String> {
+        var modified = false
+        val out = LinkedHashMap<String, String>(args.size)
+        for ((k, v) in args) {
+            if (k in TRIMMABLE_BODY_KEYS && v.length > OMITTED_BODY_NOTICE.length) {
+                out[k] = OMITTED_BODY_NOTICE
+                modified = true
+            } else {
+                out[k] = v
+            }
+        }
+        return if (modified) out else args
     }
 
     private fun recordHostBounded(args: Map<String, String>) {
@@ -96,10 +132,10 @@ class EventAggregator(
     private fun extractHost(args: Map<String, String>): String? {
         val explicitHost = args["host"]?.trim()?.takeIf { it.isNotEmpty() }
         if (explicitHost != null) {
-            return SecretRedactor.redactAndTruncate(explicitHost, maxLength = 256)
+            return TextBounds.truncate(explicitHost, maxLength = 256)
         }
         val url = args["url"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val parsedHost = runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: return null
-        return SecretRedactor.redactAndTruncate(parsedHost, maxLength = 256)
+        return TextBounds.truncate(parsedHost, maxLength = 256)
     }
 }

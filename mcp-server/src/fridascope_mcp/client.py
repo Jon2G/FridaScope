@@ -329,11 +329,13 @@ class LocalControlClient:
         mode: str = "spawn",
         profiles: list[str] | None = None,
         avoid_root_detection: bool = False,
+        capture_network_bodies: bool = True,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "package": package.strip(),
             "mode": mode,
             "avoid_root_detection": bool(avoid_root_detection),
+            "capture_network_bodies": bool(capture_network_bodies),
         }
         safe_device = validate_device_serial(device)
         if safe_device is not None:

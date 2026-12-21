@@ -2,7 +2,6 @@ package com.fridascope.pccli
 
 import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
-import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.pccli.adb.AdbClient
 import com.fridascope.pccli.adb.AdbException
 import com.fridascope.pccli.adb.CommandResult
@@ -337,12 +336,11 @@ class AdbClientTest {
             }
             assertEquals(0, runner.recordedCalls.size)
 
-            // Valid session ID pulls cleanly, validates JSON, and enforces redaction
+            // Valid session ID pulls cleanly and validates JSON without masking tokens
             val saved = client.pullStandaloneSession("SER001", "sess_01-ok", dest)
             assertTrue(saved.isFile)
             val content = saved.readText(Charsets.UTF_8)
-            assertFalse(content.contains("CANARY_PULL_SECRET"))
-            assertTrue(content.contains(SecretRedactor.MARKER_TOKEN))
+            assertTrue(content.contains("CANARY_PULL_SECRET"))
             val parsed = Json.decodeFromString<SessionReport>(content)
             assertEquals("sess_01-ok", parsed.sessionId)
             assertEquals("standalone", parsed.mode)

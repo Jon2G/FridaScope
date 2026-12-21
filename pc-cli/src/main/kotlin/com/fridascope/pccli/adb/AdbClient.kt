@@ -6,7 +6,7 @@ import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -91,7 +91,7 @@ class ProcessCommandRunner : CommandRunner {
 class AdbException(
     message: String,
     cause: Throwable? = null,
-) : RuntimeException(SecretRedactor.redactAndTruncate(message, maxLength = 512), cause)
+) : RuntimeException(TextBounds.truncate(message, maxLength = 512), cause)
 
 @Serializable
 data class AdbDevice(
@@ -314,7 +314,7 @@ class AdbClient(
                     running = true,
                     loopbackOnly = false,
                     bindAddress = nonLoopback.first(),
-                    details = SecretRedactor.redactAndTruncate(
+                    details = TextBounds.truncate(
                         "SECURITY VIOLATION: frida-server is bound to non-loopback address ${nonLoopback.joinToString(", ")}; restart with -l 127.0.0.1:$port",
                         maxLength = 256,
                     ),
@@ -416,7 +416,7 @@ class AdbClient(
         if (result.exitCode != 0 && result.stdout.isBlank()) {
             val stderrTrim = result.stderr.trim()
             val detail = if (stderrTrim.isNotEmpty()) {
-                SecretRedactor.redactAndTruncate("Unable to verify frida-server on port $remotePort: $stderrTrim", 256)
+                TextBounds.truncate("Unable to verify frida-server on port $remotePort: $stderrTrim", 256)
             } else {
                 "frida-server is not listening on 127.0.0.1:$remotePort"
             }
@@ -572,7 +572,7 @@ class AdbClient(
             )
         }
 
-        val safeReport = redactReport(parsed)
+        val safeReport = boundReport(parsed)
         val encoded = canonicalJson.encodeToString(safeReport)
         writeFileAtomic(destFile, encoded)
         return destFile
@@ -587,27 +587,27 @@ class AdbClient(
         return parsePackagesOutput(result.stdout)
     }
 
-    private fun redactReport(report: SessionReport): SessionReport {
+    private fun boundReport(report: SessionReport): SessionReport {
         return report.copy(
             events = report.events.map { ev ->
                 TraceEvent(
                     t = ev.t,
-                    category = SecretRedactor.redactAndTruncate(ev.category, maxLength = 64),
-                    api = SecretRedactor.redactAndTruncate(ev.api, maxLength = 128),
-                    args = SecretRedactor.redactArgs(ev.args),
+                    category = TextBounds.truncate(ev.category, maxLength = 64),
+                    api = TextBounds.truncate(ev.api, maxLength = 128),
+                    args = TextBounds.boundArgs(ev.args),
                     count = ev.count,
                 )
             },
             summary = SessionSummary(
                 byCategory = report.summary.byCategory,
-                hosts = report.summary.hosts.map { SecretRedactor.redactAndTruncate(it, maxLength = 256) },
+                hosts = report.summary.hosts.map { TextBounds.truncate(it, maxLength = 256) },
             ),
             detections = report.detections.map { det ->
                 DetectionRecord(
                     t = det.t,
-                    kind = SecretRedactor.redactAndTruncate(det.kind, maxLength = 64),
-                    signal = SecretRedactor.redactAndTruncate(det.signal, maxLength = 128),
-                    detail = SecretRedactor.redactAndTruncate(det.detail, maxLength = 256),
+                    kind = TextBounds.truncate(det.kind, maxLength = 64),
+                    signal = TextBounds.truncate(det.signal, maxLength = 128),
+                    detail = TextBounds.truncate(det.detail, maxLength = 256),
                 )
             },
         )

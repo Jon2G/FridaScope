@@ -27,7 +27,7 @@ export function createFileOpenObserver(noiseFilter: boolean): FileOpenObserver {
     filePath: string,
     flags: number
   ): void => {
-    if (!filePath) return;
+    if (!filePath || filePath === "/system/bin/__fs_absent__") return;
 
     // Always evaluate read-only root/Frida probes FIRST, even for paths excluded by noiseFilter
     // (such as /proc/self/maps or /system/xbin/su). Never mutate arguments or return values.

@@ -13,6 +13,7 @@ object HookAssetLoader {
         val profiles: List<String>,
         val noiseFilter: Boolean,
         val avoidRootDetection: Boolean = false,
+        val captureNetworkBodies: Boolean = true,
     )
 
     private val compactJson = Json {
@@ -23,6 +24,7 @@ object HookAssetLoader {
         profiles: Set<HookProfile>,
         noiseFilter: Boolean = true,
         avoidRootDetection: Boolean = false,
+        captureNetworkBodies: Boolean = true,
     ): String {
         val orderedIds = HookProfile.entries
             .filter { it in profiles }
@@ -32,6 +34,7 @@ object HookAssetLoader {
                 profiles = orderedIds,
                 noiseFilter = noiseFilter,
                 avoidRootDetection = avoidRootDetection,
+                captureNetworkBodies = captureNetworkBodies,
             )
         )
         return "globalThis.__FRIDASCOPE_CONFIG__ = $configJson;\n"
@@ -41,17 +44,29 @@ object HookAssetLoader {
         profiles: Set<HookProfile>,
         noiseFilter: Boolean = true,
         avoidRootDetection: Boolean = false,
+        captureNetworkBodies: Boolean = true,
     ): String {
         val stream = HookAssetLoader::class.java.classLoader
             ?.getResourceAsStream(AGENT_BUNDLE_ASSET)
             ?: error("Missing bundled hook script resource: $AGENT_BUNDLE_ASSET. Run :engine:buildHookBundles.")
         val bundle = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        return buildConfigPreamble(profiles, noiseFilter, avoidRootDetection) + bundle
+        return buildConfigPreamble(
+            profiles = profiles,
+            noiseFilter = noiseFilter,
+            avoidRootDetection = avoidRootDetection,
+            captureNetworkBodies = captureNetworkBodies,
+        ) + bundle
     }
 
     fun loadProfileScript(
         profile: HookProfile,
         noiseFilter: Boolean = true,
         avoidRootDetection: Boolean = false,
-    ): String = loadProfilesScript(setOf(profile), noiseFilter, avoidRootDetection)
+        captureNetworkBodies: Boolean = true,
+    ): String = loadProfilesScript(
+        profiles = setOf(profile),
+        noiseFilter = noiseFilter,
+        avoidRootDetection = avoidRootDetection,
+        captureNetworkBodies = captureNetworkBodies,
+    )
 }

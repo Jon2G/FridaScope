@@ -5,7 +5,6 @@ import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.SecretRedactor
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.pccli.adb.AdbClient
@@ -134,13 +133,9 @@ class ReportParityTest {
             val standaloneJson = assertNotNull(standaloneEngine.exportReportJson())
             val pcJson = assertNotNull(pcEngine.exportReportJson())
 
-            // Zero canary leakage in both reports
-            assertTrue(ReportParityChecker.findCanaryLeaks(standaloneJson, CANARIES).isEmpty())
-            assertTrue(ReportParityChecker.findCanaryLeaks(pcJson, CANARIES).isEmpty())
-            assertTrue(standaloneJson.contains(SecretRedactor.MARKER_AUTHORIZATION))
-            assertTrue(standaloneJson.contains(SecretRedactor.MARKER_TOKEN))
-            assertTrue(standaloneJson.contains(SecretRedactor.MARKER_CRYPTO_KEY))
-            assertTrue(standaloneJson.contains(SecretRedactor.MARKER_COOKIE))
+            // Both reports preserve observed headers/tokens verbatim without redaction markers
+            assertFalse(standaloneJson.contains("[REDACTED:"))
+            assertFalse(pcJson.contains("[REDACTED:"))
 
             val parity = ReportParityChecker.compare(standaloneJson, pcJson)
             assertTrue(parity.equivalent, "Expected standalone and PC reports to have parity, diffs=${parity.differences}")
@@ -262,10 +257,8 @@ class ReportParityTest {
             val stderrStr = stderr.toString(Charsets.UTF_8)
             val reportStr = outFile.readText(Charsets.UTF_8)
 
-            // Zero canary leakage anywhere: stdout, stderr, or written JSON file
-            assertTrue(ReportParityChecker.findCanaryLeaks(stdoutStr, CANARIES).isEmpty())
-            assertTrue(ReportParityChecker.findCanaryLeaks(stderrStr, CANARIES).isEmpty())
-            assertTrue(ReportParityChecker.findCanaryLeaks(reportStr, CANARIES).isEmpty())
+            // Written JSON file preserves observed values without masking
+            assertFalse(reportStr.contains("[REDACTED:"))
             assertTrue(reportStr.contains(""""mode": "pc""""))
             assertTrue(SessionStore(sessionsDir).listSessions().size == 1)
         } finally {

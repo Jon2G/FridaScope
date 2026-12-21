@@ -13,10 +13,14 @@ import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.SessionSummary
+import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.persistence.PayloadLimits
+import com.fridascope.engine.persistence.PayloadStore
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.RedactingLogger
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.persistence.StoredPayload
+import com.fridascope.engine.text.EngineLogger
+import com.fridascope.engine.text.TextBounds
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
@@ -46,7 +50,7 @@ import kotlin.math.roundToLong
 
 class TraceEngine(
     private val transport: FridaTransport = JniFridaTransport(),
-    private val logger: RedactingLogger = RedactingLogger(),
+    private val logger: EngineLogger = EngineLogger(),
     private val mode: String = "standalone",
     private val scriptLoader: ((Set<HookProfile>) -> String)? = null,
     private val clockNanos: () -> Long = System::nanoTime,
@@ -55,11 +59,14 @@ class TraceEngine(
     },
     maxUniqueRows: Int = EventAggregator.DEFAULT_MAX_UNIQUE_ROWS,
     private val sessionStore: SessionStore? = null,
+    private val payloadStore: PayloadStore? = null,
     private val checkpointIntervalMs: Long = DEFAULT_CHECKPOINT_INTERVAL_MS,
-    private val scriptLoaderWithOptions: (Set<HookProfile>, Boolean) -> String = { profiles, avoidRootDetection ->
+    private val scriptLoaderWithOptions: ((Set<HookProfile>, Boolean) -> String)? = null,
+    private val scriptLoaderWithFullOptions: (Set<HookProfile>, Boolean, Boolean) -> String = { profiles, avoidRootDetection, captureNetworkBodies ->
         HookAssetLoader.loadProfilesScript(
             profiles = profiles,
             avoidRootDetection = avoidRootDetection,
+            captureNetworkBodies = captureNetworkBodies,
         )
     },
 ) {
@@ -92,6 +99,7 @@ class TraceEngine(
     private var currentAttachMode: AttachMode = AttachMode.SPAWN
     private var currentProfiles: Set<HookProfile> = HookProfile.ALL
     private var currentAvoidRootDetection: Boolean = false
+    private var currentCaptureNetworkBodies: Boolean = true
     private var startedAtNanos: Long = 0L
     private var dirtyVersion: Long = 0L
     private var lastFlushedVersion: Long = -1L
@@ -116,10 +124,10 @@ class TraceEngine(
         transport.enumerateRunningProcesses(address.trim()).map { proc ->
             RunningProcessInfo(
                 pid = proc.pid,
-                name = SecretRedactor.redactAndTruncate(proc.name, maxLength = 128),
+                name = TextBounds.truncate(proc.name, maxLength = 128),
                 identifier = proc.identifier
                     ?.takeIf { it.isNotBlank() }
-                    ?.let { SecretRedactor.redactAndTruncate(it, maxLength = 128) },
+                    ?.let { TextBounds.truncate(it, maxLength = 128) },
             )
         }
     }
@@ -130,12 +138,14 @@ class TraceEngine(
         profile: HookProfile,
         address: String = DEFAULT_FRIDA_ADDRESS,
         avoidRootDetection: Boolean = false,
+        captureNetworkBodies: Boolean = true,
     ): Result<String> = startTrace(
         packageName = packageName,
         attachMode = attachMode,
         profiles = setOf(profile),
         address = address,
         avoidRootDetection = avoidRootDetection,
+        captureNetworkBodies = captureNetworkBodies,
     )
 
     fun startTrace(
@@ -144,6 +154,7 @@ class TraceEngine(
         profiles: Set<HookProfile> = HookProfile.ALL,
         address: String = DEFAULT_FRIDA_ADDRESS,
         avoidRootDetection: Boolean = false,
+        captureNetworkBodies: Boolean = true,
     ): Result<String> {
         val trimmedPkg = packageName.trim()
         if (trimmedPkg.isEmpty()) {
@@ -181,6 +192,7 @@ class TraceEngine(
             currentAttachMode = attachMode
             currentProfiles = effectiveProfiles
             currentAvoidRootDetection = avoidRootDetection
+            currentCaptureNetworkBodies = captureNetworkBodies
             startedAtNanos = clockNanos()
             dirtyVersion = 1L
             lastFlushedVersion = 0L
@@ -195,12 +207,14 @@ class TraceEngine(
                 attachMode = attachMode,
                 profiles = effectiveProfiles,
                 avoidRootDetection = avoidRootDetection,
+                captureNetworkBodies = captureNetworkBodies,
             )
         }
 
         return runCatching {
             val scriptSource = scriptLoader?.invoke(effectiveProfiles)
-                ?: scriptLoaderWithOptions(effectiveProfiles, avoidRootDetection)
+                ?: scriptLoaderWithOptions?.invoke(effectiveProfiles, avoidRootDetection)
+                ?: scriptLoaderWithFullOptions(effectiveProfiles, avoidRootDetection, captureNetworkBodies)
             val callback = object : NativeSessionCallback {
                 override fun onScriptMessage(messageJson: String) {
                     handleFridaMessage(sessionId, messageJson)
@@ -240,7 +254,7 @@ class TraceEngine(
             }
             sessionId
         }.onFailure { err ->
-            val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+            val safeErr = TextBounds.truncate(err.message ?: err.javaClass.simpleName, 256)
             val executorToStop: ScheduledExecutorService?
             synchronized(lock) {
                 executorToStop = if (currentSessionId == sessionId) {
@@ -294,8 +308,10 @@ class TraceEngine(
         buildReportLocked()
     }
 
-    fun exportReportJson(): String? = synchronized(lock) {
-        buildReportLocked()?.let { json.encodeToString(it) }
+    fun exportReportJson(includeFullBodies: Boolean = false): String? {
+        val report = synchronized(lock) { buildReportLocked() } ?: return null
+        val effective = if (includeFullBodies) hydrateReportWithFullBodies(report) else report
+        return json.encodeToString(effective)
     }
 
     fun listSavedSessions(): List<SessionMetadata> {
@@ -308,19 +324,71 @@ class TraceEngine(
         return sessionStore?.loadSession(sessionId)
     }
 
-    fun exportSessionJson(sessionId: String): String? {
+    fun exportSessionJson(sessionId: String, includeFullBodies: Boolean = false): String? {
         awaitPendingDetachPersist()
-        return sessionStore?.loadSession(sessionId)?.let { json.encodeToString(it) }
+        val report = sessionStore?.loadSession(sessionId) ?: return null
+        val effective = if (includeFullBodies) hydrateReportWithFullBodies(report) else report
+        return json.encodeToString(effective)
+    }
+
+    fun loadFullBody(sessionId: String, bodyId: String): StoredPayload? {
+        awaitPendingDetachPersist()
+        return payloadStore?.loadBody(sessionId, bodyId)
+    }
+
+    fun hasStoredBodies(sessionId: String?): Boolean {
+        if (sessionId.isNullOrBlank()) return false
+        awaitPendingDetachPersist()
+        return payloadStore?.hasBodiesForSession(sessionId) == true
     }
 
     fun deleteSavedSession(sessionId: String): Boolean {
         awaitPendingDetachPersist()
-        return sessionStore?.deleteSession(sessionId) ?: false
+        val deleted = sessionStore?.deleteSession(sessionId) ?: false
+        runCatching { payloadStore?.deleteSessionBodies(sessionId) }
+        return deleted
     }
 
     fun clearSavedSessions(): Int {
         awaitPendingDetachPersist()
-        return sessionStore?.clearAllSessions() ?: 0
+        val deleted = sessionStore?.clearAllSessions() ?: 0
+        runCatching { payloadStore?.clearAll() }
+        return deleted
+    }
+
+    private fun hydrateReportWithFullBodies(report: SessionReport): SessionReport {
+        val store = payloadStore ?: return report
+        val storedMap = runCatching { store.loadAllForSession(report.sessionId) }
+            .getOrDefault(emptyMap())
+        if (storedMap.isEmpty()) return report
+
+        val hydratedEvents = report.events.map { event ->
+            val reqId = event.args["request_body_id"]
+            val resId = event.args["response_body_id"]
+            val reqPayload = reqId?.let { storedMap[it] }
+            val resPayload = resId?.let { storedMap[it] }
+            if (reqPayload == null && resPayload == null) {
+                event
+            } else {
+                val updatedArgs = LinkedHashMap(event.args)
+                if (reqPayload != null) {
+                    updatedArgs["request_body"] = TextBounds.truncate(
+                        reqPayload.bodyText,
+                        maxLength = PayloadLimits.FULL_BODY_MAX_CHARS,
+                    )
+                    updatedArgs["request_body_truncated"] = "false"
+                }
+                if (resPayload != null) {
+                    updatedArgs["response_body"] = TextBounds.truncate(
+                        resPayload.bodyText,
+                        maxLength = PayloadLimits.FULL_BODY_MAX_CHARS,
+                    )
+                    updatedArgs["response_body_truncated"] = "false"
+                }
+                event.copy(args = updatedArgs)
+            }
+        }
+        return report.copy(events = hydratedEvents)
     }
 
     fun sessionStorageStats(): SessionStorageStats? {
@@ -386,7 +454,7 @@ class TraceEngine(
             val (report, version) = toFlush
             val savedFile = runCatching { store.saveAtomic(report) }
                 .onFailure { err ->
-                    val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+                    val safeErr = TextBounds.truncate(err.message ?: err.javaClass.simpleName, 256)
                     logger.warn(TAG, "Checkpoint save failed for $sessionId: $safeErr")
                 }
                 .getOrNull() ?: return
@@ -452,7 +520,7 @@ class TraceEngine(
                             desc.isNotEmpty() -> desc
                             else -> "Frida script runtime error"
                         }
-                        val safeDetail = SecretRedactor.redactAndTruncate(combined, maxLength = 256)
+                        val safeDetail = TextBounds.truncate(combined, maxLength = 256)
                         detections.recordScriptError(elapsedSeconds(), safeDetail)
                         dirtyVersion += 1L
                         logger.warn(TAG, "Frida script error: $safeDetail")
@@ -469,7 +537,7 @@ class TraceEngine(
                 }
                 publishSnapshot(_state.value.status, pid = activeSession?.pid, error = _state.value.lastError)
             }.onFailure { parseErr ->
-                val safeErr = SecretRedactor.redactAndTruncate(parseErr.message ?: "malformed message", 256)
+                val safeErr = TextBounds.truncate(parseErr.message ?: "malformed message", 256)
                 logger.warn(TAG, "Dropped malformed Frida message: $safeErr")
             }
         }
@@ -490,6 +558,9 @@ class TraceEngine(
                 if (items.isNotEmpty()) {
                     dirtyVersion += 1L
                 }
+            }
+            "body_blob" -> {
+                ingestBodyBlobLocked(obj)
             }
             "dropped" -> {
                 val count = obj["count"]?.jsonPrimitive?.intOrNull
@@ -517,12 +588,45 @@ class TraceEngine(
         }
     }
 
+    private fun ingestBodyBlobLocked(obj: JsonObject) {
+        val store = payloadStore ?: return
+        val sessionId = currentSessionId ?: return
+        val bodyId = obj["body_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (!PayloadLimits.VALID_ID_REGEX.matches(bodyId)) return
+        val rawText = obj["text"]?.jsonPrimitive?.contentOrNull ?: return
+        if (rawText.isEmpty()) return
+
+        val direction = obj["direction"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+        val contentType = obj["content_type"]?.jsonPrimitive?.contentOrNull ?: ""
+        val byteLen = obj["byte_len"]?.jsonPrimitive?.intOrNull
+            ?: obj["byte_len"]?.jsonPrimitive?.doubleOrNull?.toInt()
+            ?: rawText.length
+
+        val boundedFullBody = TextBounds.truncate(
+            rawText,
+            maxLength = PayloadLimits.FULL_BODY_MAX_CHARS,
+        )
+        runCatching {
+            store.saveBody(
+                sessionId = sessionId,
+                bodyId = bodyId,
+                direction = direction,
+                contentType = contentType,
+                originalBytes = byteLen,
+                bodyText = boundedFullBody,
+            )
+        }.onFailure { err ->
+            val safeErr = TextBounds.truncate(err.message ?: err.javaClass.simpleName, 256)
+            logger.warn(TAG, "Failed to persist full network body $bodyId: $safeErr")
+        }
+    }
+
     private fun ingestSingleEventLocked(obj: JsonObject) {
-        val category = SecretRedactor.redactAndTruncate(
+        val category = TextBounds.truncate(
             obj["category"]?.jsonPrimitive?.contentOrNull ?: "unknown",
             maxLength = 64,
         )
-        val api = SecretRedactor.redactAndTruncate(
+        val api = TextBounds.truncate(
             obj["api"]?.jsonPrimitive?.contentOrNull ?: "unknown",
             maxLength = 128,
         )
@@ -536,7 +640,7 @@ class TraceEngine(
                 }
             }
         }
-        val redactedArgs = SecretRedactor.redactArgs(rawArgs)
+        val boundedArgs = TextBounds.boundArgs(rawArgs)
         val eventTime = obj["t"]?.jsonPrimitive?.doubleOrNull
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?: elapsedSeconds()
@@ -545,7 +649,7 @@ class TraceEngine(
             timestampSeconds = roundMillis(eventTime),
             category = category,
             api = api,
-            redactedArgs = redactedArgs,
+            args = boundedArgs,
         )
     }
 
@@ -569,7 +673,7 @@ class TraceEngine(
             activeSession = null
             executorToStop = checkpointExecutor
             checkpointExecutor = null
-            val safeReason = SecretRedactor.redactAndTruncate(reason, 128)
+            val safeReason = TextBounds.truncate(reason, 128)
             disconnectError = if (reason == "server-terminated" || reason == "device-lost") {
                 "frida-server disconnected ($safeReason); partial session saved."
             } else {
@@ -649,6 +753,7 @@ class TraceEngine(
             attachMode = currentAttachMode,
             profiles = currentProfiles,
             avoidRootDetection = currentAvoidRootDetection,
+            captureNetworkBodies = currentCaptureNetworkBodies,
             events = report?.events ?: emptyList(),
             summary = report?.summary ?: SessionSummary(),
             detections = report?.detections ?: emptyList(),

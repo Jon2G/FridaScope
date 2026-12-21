@@ -14,7 +14,11 @@ import {
   safeReadUtf8,
   safeStr,
 } from "../common/runtime";
-import { getFakeMissingPathPtr, maybeHiddenPathPtr } from "./filesystem";
+import {
+  FAKE_MISSING_PATH,
+  getFakeMissingPathPtr,
+  maybeHiddenPathPtr,
+} from "./filesystem";
 import {
   getCachedSelfPackageName,
   setCachedSelfPackageName,
@@ -527,7 +531,7 @@ export function installProcMaskingNativeHooks(options?: {
 
               // Read path ONCE per call (never duplicate safeReadUtf8 / findRangeByAddress).
               const rawPath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
-              if (!rawPath) return;
+              if (!rawPath || rawPath === FAKE_MISSING_PATH) return;
 
               // 1. Run observe-only file profile listener FIRST on unmodified path arguments.
               if (shouldObserve) {

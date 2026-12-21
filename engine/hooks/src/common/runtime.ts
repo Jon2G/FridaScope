@@ -30,10 +30,13 @@ export interface ResolvedAgentConfig {
   noiseFilter: boolean;
   detections: boolean;
   avoidRootDetection: boolean;
+  captureNetworkBodies: boolean;
   unknownProfiles: string[];
 }
 
 export const MAX_IPC_ARG_LEN = 8192;
+export const INLINE_BODY_PREVIEW_CHARS = 4096;
+export const MAX_FULL_BODY_CAPTURE_BYTES = 512 * 1024;
 export const FLUSH_INTERVAL_MS = 100;
 export const MAX_BATCH_SIZE = 32;
 export const MAX_EVENTS_PER_WINDOW = 200;
@@ -76,6 +79,7 @@ let disposed = false;
 let windowStartMs = startedAtMs;
 let eventsInWindow = 0;
 let droppedSinceFlush = 0;
+let bodyIdSeq = 0;
 
 export function isDisposed(): boolean {
   return disposed;
@@ -105,6 +109,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
   const noiseFilter = raw?.noiseFilter !== false;
   const detections = raw?.detections !== false;
   const avoidRootDetection = raw?.avoidRootDetection === true;
+  const captureNetworkBodies = raw?.captureNetworkBodies !== false;
   const unknownProfiles: string[] = [];
 
   if (!raw || raw.profiles === undefined || raw.profiles === null) {
@@ -113,6 +118,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
       noiseFilter,
       detections,
       avoidRootDetection,
+      captureNetworkBodies,
       unknownProfiles,
     };
   }
@@ -123,6 +129,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
       noiseFilter,
       detections,
       avoidRootDetection,
+      captureNetworkBodies,
       unknownProfiles: ["<non-array-profiles>"],
     };
   }
@@ -152,6 +159,7 @@ export function readAgentConfig(): ResolvedAgentConfig {
     noiseFilter,
     detections,
     avoidRootDetection,
+    captureNetworkBodies,
     unknownProfiles,
   };
 }
@@ -270,6 +278,143 @@ export function emitDetection(
   } catch {
     // Ignore IPC errors during teardown.
   }
+}
+
+export function emitBodyBlob(
+  bodyId: string,
+  direction: "request" | "response",
+  contentType: string,
+  byteLen: number,
+  text: string
+): void {
+  if (disposed || !bodyId || !text) return;
+  try {
+    send({
+      kind: "body_blob",
+      body_id: safeStr(bodyId, 64),
+      direction,
+      content_type: safeStr(contentType, 128),
+      byte_len: Math.max(0, Math.floor(byteLen)),
+      text: safeStr(text, MAX_FULL_BODY_CAPTURE_BYTES),
+    });
+  } catch {
+    // Ignore IPC errors during teardown.
+  }
+}
+
+const BINARY_MEDIA_PREFIXES = [
+  "image/",
+  "video/",
+  "audio/",
+  "font/",
+];
+
+const BINARY_MEDIA_EXACT = new Set<string>([
+  "application/octet-stream",
+  "application/pdf",
+  "application/zip",
+  "application/gzip",
+  "application/x-gzip",
+  "application/x-tar",
+  "application/x-7z-compressed",
+  "application/x-rar-compressed",
+  "application/vnd.android.package-archive",
+  "application/protobuf",
+  "application/x-protobuf",
+  "application/grpc",
+  "application/wasm",
+  "application/cbor",
+  "application/msgpack",
+]);
+
+export function isBinaryMediaType(contentType: string): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";")[0].trim().toLowerCase();
+  if (!mediaType) return false;
+  if (BINARY_MEDIA_EXACT.has(mediaType)) return true;
+  for (let i = 0; i < BINARY_MEDIA_PREFIXES.length; i++) {
+    if (mediaType.startsWith(BINARY_MEDIA_PREFIXES[i])) return true;
+  }
+  return false;
+}
+
+export function isPrintableTextBytes(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return true;
+  const sampleLen = Math.min(bytes.length, 4096);
+  let printable = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (
+      b === 0x09 ||
+      b === 0x0a ||
+      b === 0x0d ||
+      (b >= 0x20 && b <= 0x7e) ||
+      b >= 0x80
+    ) {
+      printable += 1;
+    } else if (b === 0x00) {
+      return false;
+    }
+  }
+  return printable / sampleLen >= PRINTABLE_ASCII_MIN_RATIO;
+}
+
+export interface PreparedBodyCapture {
+  preview: string;
+  truncated: boolean;
+  bodyId?: string;
+}
+
+export function prepareCapturedBody(
+  bytes: Uint8Array,
+  totalByteLen: number,
+  contentType: string,
+  direction: "request" | "response",
+  emitBlob: (
+    bodyId: string,
+    dir: "request" | "response",
+    ct: string,
+    len: number,
+    text: string
+  ) => void = emitBodyBlob
+): PreparedBodyCapture {
+  const effectiveBytes =
+    Number.isFinite(totalByteLen) && totalByteLen >= 0
+      ? Math.floor(totalByteLen)
+      : bytes.length;
+
+  if (bytes.length === 0) {
+    return { preview: "", truncated: false };
+  }
+
+  if (isBinaryMediaType(contentType) || !isPrintableTextBytes(bytes)) {
+    const typeLabel = contentType ? `${contentType.split(";")[0].trim()}, ` : "";
+    return {
+      preview: `<binary: ${typeLabel}${effectiveBytes} bytes>`,
+      truncated: false,
+    };
+  }
+
+  const decoded = decodeUtf8Bytes(bytes);
+  const exceedsPreview = decoded.length > INLINE_BODY_PREVIEW_CHARS;
+  const exceedsCaptured = effectiveBytes > bytes.length;
+
+  if (!exceedsPreview && !exceedsCaptured) {
+    return { preview: decoded, truncated: false };
+  }
+
+  bodyIdSeq += 1;
+  const bodyId = `b_${bodyIdSeq}_${(Date.now() & 0xffffff).toString(16)}`;
+  emitBlob(bodyId, direction, contentType, effectiveBytes, decoded);
+
+  const preview = exceedsPreview
+    ? decoded.slice(0, INLINE_BODY_PREVIEW_CHARS - 3) + "..."
+    : decoded;
+  return {
+    preview,
+    truncated: true,
+    bodyId,
+  };
 }
 
 export function emitWarning(message: string): void {
@@ -599,7 +744,7 @@ export function summarizeNativeBuffer(
       return `<null:${totalLen} bytes>`;
     }
 
-    const clampedMax = Math.max(16, Math.min(Math.floor(maxPreviewBytes), 1024));
+    const clampedMax = Math.max(16, Math.min(Math.floor(maxPreviewBytes), 2048));
     const readLen = Math.min(totalLen, clampedMax);
     const ab = ptr.readByteArray(readLen);
     if (ab === null || ab === undefined) {

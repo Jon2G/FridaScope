@@ -29,10 +29,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,6 +50,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,8 +59,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +72,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fridascope.app.DEFAULT_MAX_RENDERED_ROWS
 import com.fridascope.app.FridaScopeViewModel
 import com.fridascope.app.filterAndCapEvents
+import com.fridascope.app.formatByteCount
 import com.fridascope.app.resolveDisplayedAvoidRootDetection
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.HookProfile
@@ -92,6 +99,7 @@ fun LiveReportScreen(
     vm: FridaScopeViewModel,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit = {},
+    onOpenEventDetail: (String?, TraceEvent) -> Unit = { _, _ -> },
 ) {
     val engineState by vm.engineState.collectAsStateWithLifecycle()
     val liveDisplay by vm.displayedLiveSnapshot.collectAsStateWithLifecycle()
@@ -106,19 +114,25 @@ fun LiveReportScreen(
 
     var showSessionsSheet by remember { mutableStateOf(false) }
     var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
+    var pendingExportIncludeFullBodies by remember { mutableStateOf(false) }
+    var exportChoiceDialogSessionId by remember { mutableStateOf<String?>(null) }
+    var showExportChoiceDialog by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         val sid = pendingExportSessionId
+        val includeFull = pendingExportIncludeFullBodies
         pendingExportSessionId = null
+        pendingExportIncludeFullBodies = false
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val payload = vm.resolveExportJson(sid)
+            val payload = vm.resolveExportJson(sid, includeFullBodies = includeFull)
             if (payload == null) {
                 snackbarHostState.showSnackbar("No canonical report available to export yet")
                 return@launch
@@ -136,12 +150,27 @@ fun LiveReportScreen(
             }
             result.fold(
                 onSuccess = { (name, size) ->
-                    snackbarHostState.showSnackbar("Exported $name ($size bytes)")
+                    val modeTag = if (includeFull) " (full bodies)" else ""
+                    snackbarHostState.showSnackbar("Exported $name$modeTag ($size bytes)")
                 },
                 onFailure = { err ->
                     snackbarHostState.showSnackbar("Export failed: ${err.message ?: "I/O error"}")
                 },
             )
+        }
+    }
+
+    val beginExport: (String?) -> Unit = { targetSid ->
+        scope.launch {
+            val hasFull = vm.hasStoredBodies(targetSid)
+            if (hasFull) {
+                exportChoiceDialogSessionId = targetSid
+                showExportChoiceDialog = true
+            } else {
+                pendingExportSessionId = targetSid
+                pendingExportIncludeFullBodies = false
+                exportLauncher.launch(vm.suggestedExportFileName(targetSid))
+            }
         }
     }
 
@@ -230,7 +259,18 @@ fun LiveReportScreen(
                     Text("Apps", style = MaterialTheme.typography.labelMedium)
                 }
 
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = targetPkg.isNotBlank()) {
+                            clipboardManager.setText(AnnotatedString(targetPkg))
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Copied $targetPkg")
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                ) {
                     Text(
                         text = targetPkg.ifBlank { "(no package)" },
                         fontFamily = FontFamily.Monospace,
@@ -407,10 +447,7 @@ fun LiveReportScreen(
                 }
 
                 OutlinedButton(
-                    onClick = {
-                        pendingExportSessionId = viewingSaved?.sessionId
-                        exportLauncher.launch(vm.suggestedExportFileName(viewingSaved?.sessionId))
-                    },
+                    onClick = { beginExport(viewingSaved?.sessionId) },
                     enabled = canExport,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
@@ -616,11 +653,15 @@ fun LiveReportScreen(
                         }
                     }
                 } else {
+                    val activeSessionId = viewingSaved?.sessionId ?: engineState.sessionId
                     itemsIndexed(
                         items = filteredResult.visibleRows,
                         key = { idx, ev -> "$idx:${ev.category}:${ev.api}:${ev.t}" },
                     ) { _, ev ->
-                        AggregatedEventCard(event = ev)
+                        AggregatedEventCard(
+                            event = ev,
+                            onClick = { onOpenEventDetail(activeSessionId, ev) },
+                        )
                     }
                 }
 
@@ -659,8 +700,7 @@ fun LiveReportScreen(
             },
             onExportSession = { sessionId ->
                 showSessionsSheet = false
-                pendingExportSessionId = sessionId
-                exportLauncher.launch(vm.suggestedExportFileName(sessionId))
+                beginExport(sessionId)
             },
             onDeleteSession = { sessionId ->
                 vm.deleteSavedSession(sessionId)
@@ -671,6 +711,53 @@ fun LiveReportScreen(
             onReturnToLive = {
                 showSessionsSheet = false
                 vm.exitSavedSession()
+            },
+        )
+    }
+
+    if (showExportChoiceDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportChoiceDialog = false },
+            containerColor = FridaColors.Surface,
+            title = {
+                Text(
+                    text = "Export JSON Report",
+                    color = FridaColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = "This session has full network bodies (> 4 KB) saved in the local app database. Would you like to include full bodies in the exported JSON?",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FridaColors.TextMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val sid = exportChoiceDialogSessionId
+                        showExportChoiceDialog = false
+                        pendingExportSessionId = sid
+                        pendingExportIncludeFullBodies = true
+                        exportLauncher.launch(vm.suggestedExportFileName(sid))
+                    },
+                ) {
+                    Text("Full Bodies")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        val sid = exportChoiceDialogSessionId
+                        showExportChoiceDialog = false
+                        pendingExportSessionId = sid
+                        pendingExportIncludeFullBodies = false
+                        exportLauncher.launch(vm.suggestedExportFileName(sid))
+                    },
+                ) {
+                    Text("4 KB Previews")
+                }
             },
         )
     }
@@ -724,13 +811,22 @@ private fun DetectionsBanner(detections: List<DetectionRecord>) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AggregatedEventCard(event: TraceEvent) {
-    var expanded by remember { mutableStateOf(false) }
+private fun AggregatedEventCard(
+    event: TraceEvent,
+    onClick: () -> Unit,
+) {
     val catColor = categoryAccentColor(event.category)
-    val formattedArgs = remember(event.args) {
+    val isNetworkHttp = event.category == "network" &&
+        (!event.args["url"].isNullOrBlank() || !event.args["method"].isNullOrBlank())
+    val formattedArgs = remember(event.args, isNetworkHttp) {
         if (event.args.isEmpty()) {
             ""
+        } else if (isNetworkHttp) {
+            event.args["url"].orEmpty().ifBlank {
+                event.args.entries.joinToString(" | ") { (k, v) -> "$k=$v" }
+            }
         } else {
             event.args.entries.joinToString(" | ") { (k, v) -> "$k=$v" }
         }
@@ -741,7 +837,7 @@ private fun AggregatedEventCard(event: TraceEvent) {
         border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = formattedArgs.length > 90) { expanded = !expanded },
+            .clickable(onClick = onClick),
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
             Row(
@@ -784,18 +880,103 @@ private fun AggregatedEventCard(event: TraceEvent) {
                     )
                 }
 
-                Surface(
-                    color = FridaColors.SurfaceElevated,
-                    shape = RoundedCornerShape(5.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = "x${event.count}",
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = FridaColors.Secondary,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    Surface(
+                        color = FridaColors.SurfaceElevated,
+                        shape = RoundedCornerShape(5.dp),
+                    ) {
+                        Text(
+                            text = "x${event.count}",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FridaColors.Secondary,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Inspect event details",
+                        tint = FridaColors.TextMuted,
+                        modifier = Modifier.size(16.dp),
                     )
+                }
+            }
+
+            if (isNetworkHttp) {
+                val method = event.args["method"].orEmpty()
+                val status = event.args["status"].orEmpty()
+                val reqSize = formatByteCount(event.args["request_body_bytes"])
+                val resSize = formatByteCount(event.args["response_body_bytes"])
+                if (method.isNotEmpty() || status.isNotEmpty() || reqSize != null || resSize != null) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (method.isNotEmpty()) {
+                            Surface(
+                                color = FridaColors.Secondary.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = method,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FridaColors.Secondary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (status.isNotEmpty()) {
+                            val stColor = httpStatusColor(status)
+                            Surface(
+                                color = stColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = status,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = stColor,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (reqSize != null) {
+                            Surface(
+                                color = FridaColors.SurfaceElevated,
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = "Req $reqSize",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FridaColors.TextMuted,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (resSize != null) {
+                            Surface(
+                                color = FridaColors.SurfaceElevated,
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = "Res $resSize",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FridaColors.TextMuted,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -806,7 +987,7 @@ private fun AggregatedEventCard(event: TraceEvent) {
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                     color = FridaColors.TextPrimary,
-                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .background(FridaColors.Background, RoundedCornerShape(6.dp))

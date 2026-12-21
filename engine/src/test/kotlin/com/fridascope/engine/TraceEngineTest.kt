@@ -9,8 +9,7 @@ import com.fridascope.engine.model.RunningProcessInfo
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.RedactingLogger
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.EngineLogger
 import com.fridascope.engine.transport.ActiveTransportSession
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
@@ -97,7 +96,7 @@ class TraceEngineTest {
             noiseFilter = true,
         )
         assertEquals(
-            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\",\"crypto\"],\"noiseFilter\":true,\"avoidRootDetection\":false};\n",
+            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\",\"crypto\"],\"noiseFilter\":true,\"avoidRootDetection\":false,\"captureNetworkBodies\":true};\n",
             preamble,
         )
 
@@ -107,7 +106,7 @@ class TraceEngineTest {
             avoidRootDetection = true,
         )
         assertEquals(
-            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\"],\"noiseFilter\":true,\"avoidRootDetection\":true};\n",
+            "globalThis.__FRIDASCOPE_CONFIG__ = {\"profiles\":[\"network\"],\"noiseFilter\":true,\"avoidRootDetection\":true,\"captureNetworkBodies\":true};\n",
             preambleAvoidOn,
         )
     }
@@ -176,8 +175,7 @@ class TraceEngineTest {
         assertEquals(1, onReport.detections.size)
         assertEquals("/system/bin/su", onReport.detections[0].detail)
         val onExported = assertNotNull(engine.exportReportJson())
-        assertFalse(onExported.contains("CANARY_AVOID_ON_AUTH"))
-        assertTrue(onExported.contains(SecretRedactor.MARKER_AUTHORIZATION))
+        assertTrue(onExported.contains("CANARY_AVOID_ON_AUTH"))
         val onJsonObj = Json.parseToJsonElement(onExported).jsonObject
         assertTrue(onJsonObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
 
@@ -238,7 +236,7 @@ class TraceEngineTest {
         val timestamps = listOf("2026-12-20T22:00:00Z", "2026-12-20T22:05:00Z")
         val engine = TraceEngine(
             transport = fake,
-            logger = RedactingLogger { _, _, m -> logs.add(m) },
+            logger = EngineLogger { _, _, m -> logs.add(m) },
             scriptLoader = { profiles -> HookAssetLoader.buildConfigPreamble(profiles) + "// stub-script" },
             clockNanos = { fakeNanos },
             nowIsoProvider = { timestamps[nowTick.coerceAtMost(timestamps.lastIndex)].also { nowTick++ } },
@@ -301,16 +299,14 @@ class TraceEngineTest {
 
         val netEvent = report.events.first { it.category == "network" }
         assertEquals(5, netEvent.count)
-        assertEquals(SecretRedactor.MARKER_AUTHORIZATION, netEvent.args["value"])
+        assertEquals("Bearer SMOKE_SECRET", netEvent.args["value"])
         assertEquals(5, report.summary.byCategory["network"])
         assertEquals(1, report.summary.byCategory["lifecycle"])
         assertTrue(report.summary.hosts.contains("127.0.0.1"))
 
         val exportedJson = assertNotNull(engine.exportReportJson())
-        assertFalse(exportedJson.contains("SMOKE_SECRET"))
-        assertTrue(exportedJson.contains(SecretRedactor.MARKER_AUTHORIZATION))
-        assertTrue(exportedJson.contains(SecretRedactor.MARKER_TOKEN))
-        assertTrue(logs.none { it.contains("SMOKE_SECRET") })
+        assertTrue(exportedJson.contains("Bearer SMOKE_SECRET"))
+        assertTrue(exportedJson.contains("SMOKE_SECRET_QUERY"))
 
         val decoded = Json.decodeFromString<SessionReport>(exportedJson)
         assertEquals(report.sessionId, decoded.sessionId)
@@ -372,7 +368,7 @@ class TraceEngineTest {
         val report = assertNotNull(engine.stopTrace())
         assertEquals(2, report.events.size)
         assertEquals(23, report.droppedEvents) // 1 row-cap + 17 + 5 JS-side drops
-        assertTrue(report.events.all { it.args["raw_key"] == SecretRedactor.MARKER_CRYPTO_KEY })
+        assertTrue(report.events.all { it.args["raw_key"].orEmpty().startsWith("CANARY_RAW_KEY_") })
 
         assertEquals(2, report.detections.size)
         assertEquals("root-probe", report.detections[0].kind)
@@ -381,8 +377,7 @@ class TraceEngineTest {
 
         assertEquals("frida-probe", report.detections[1].kind)
         assertEquals("openat", report.detections[1].signal)
-        assertFalse(report.detections[1].detail.contains("CANARY_DET"))
-        assertTrue(report.detections[1].detail.contains(SecretRedactor.MARKER_AUTHORIZATION))
+        assertTrue(report.detections[1].detail.contains("CANARY_DET"))
     }
 
     @Test
@@ -517,8 +512,7 @@ class TraceEngineTest {
         assertEquals(2, procs.size)
         assertEquals(1001, procs[0].pid)
         assertEquals("com.fridascope.fixture", procs[0].identifier)
-        assertFalse(procs[1].name.contains("CANARY_PROC_1"))
-        assertTrue(procs[1].name.contains(SecretRedactor.MARKER_AUTHORIZATION))
+        assertTrue(procs[1].name.contains("CANARY_PROC_1"))
 
         // Failure propagation
         fake.enumerateFailure = RuntimeException("frida-server unreachable")
@@ -535,16 +529,15 @@ class TraceEngineTest {
             JniFridaTransport().enumerateRunningProcesses("192.168.1.50:27042")
         }
 
-        // Direct JSON parsing + UTF-8/redaction check for JniFridaTransport
-        val parsed = JniFridaTransport.parseAndRedactProcessesJson(
+        // Direct JSON parsing + UTF-8 check for JniFridaTransport
+        val parsed = JniFridaTransport.parseProcessesJson(
             """[{"pid":42,"name":"App 🔥","identifier":"com.example.app"},{"pid":43,"name":"daemon token=CANARY_JSON_PROC"}]"""
         )
         assertEquals(2, parsed.size)
         assertEquals("App 🔥", parsed[0].name)
         assertEquals("com.example.app", parsed[0].identifier)
         assertNull(parsed[1].identifier)
-        assertFalse(parsed[1].name.contains("CANARY_JSON_PROC"))
-        assertTrue(parsed[1].name.contains(SecretRedactor.MARKER_TOKEN))
+        assertTrue(parsed[1].name.contains("CANARY_JSON_PROC"))
     }
 
     @Test
@@ -612,8 +605,7 @@ class TraceEngineTest {
             assertEquals("session-detach", persisted1.detections[0].kind)
             assertEquals("server-terminated", persisted1.detections[0].signal)
             val rawJson1 = store.sessionFile(session1Id).readText(Charsets.UTF_8)
-            assertFalse(rawJson1.contains("CANARY_DISCONNECT_TOK"))
-            assertTrue(rawJson1.contains(SecretRedactor.MARKER_AUTHORIZATION))
+            assertTrue(rawJson1.contains("CANARY_DISCONNECT_TOK"))
 
             // Immediate fresh startTrace() must succeed once frida-server restarts
             fake.nextPid = 54321
@@ -722,12 +714,11 @@ class TraceEngineTest {
             assertEquals(TraceStatus.ERROR, errState.status)
             assertNull(errState.pid)
             val errMsg = assertNotNull(errState.lastError)
-            assertFalse(errMsg.contains("CANARY_SCRIPT_ERR"))
-            assertTrue(errMsg.contains(SecretRedactor.MARKER_AUTHORIZATION))
+            assertTrue(errMsg.contains("CANARY_SCRIPT_ERR"))
             assertEquals(1, errState.detections.size)
             assertEquals("session-start-error", errState.detections[0].kind)
             assertEquals("frida-start-error", errState.detections[0].signal)
-            assertFalse(errState.detections[0].detail.contains("CANARY_SCRIPT_ERR"))
+            assertTrue(errState.detections[0].detail.contains("CANARY_SCRIPT_ERR"))
             assertEquals(0, fake.closedCount)
 
             // Subsequent trace must succeed cleanly without stale error state or leaked handles

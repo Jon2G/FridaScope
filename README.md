@@ -2,7 +2,7 @@
 
 **See what Android apps actually do at runtime.**
 
-FridaScope is an on-device Android API tracer powered by **Frida 17**. Pick any installed app, watch its live network requests, file access, cryptography, IPC, location lookups, and lifecycle events, and export clean JSON or Markdown reports with sensitive secrets automatically redacted.
+FridaScope is an on-device Android API tracer powered by **Frida 17**. Pick any installed app, watch its live network requests (including payloads and responses), file access, cryptography, IPC, location lookups, and lifecycle events, and export clean JSON or Markdown reports.
 
 Use FridaScope **standalone on a rooted Android phone**, from your **PC over USB/ADB**, or through an **MCP server** connected to your AI assistant.
 
@@ -19,8 +19,8 @@ Use FridaScope **standalone on a rooted Android phone**, from your **PC over USB
 ## Key Features
 
 - **Standalone Android App:** Browse installed user and system apps, see live running PIDs, switch between **Spawn** and **Attach** modes, choose hook profiles, and trace in the background across app switches and screen lock.
-- **Live Redacted API Stream:** Inspect Java and native API calls in real time with category filters, text search, pause/resume, detection alerts, saved session history, and one-tap JSON export.
-- **Automatic Secret Redaction:** Authorization headers, cookies, API tokens, private keys, and high-entropy secrets are automatically replaced with structured markers (`[REDACTED:AUTHORIZATION]`, `[REDACTED:COOKIE]`, `[REDACTED:TOKEN]`, `[REDACTED:CRYPTO_KEY]`, `[REDACTED:SECRET]`) before events ever hit the screen, disk, or export.
+- **Live API Stream & Category Detail Tabs:** Inspect Java and native API calls in real time with category filters, text search, pause/resume, detection alerts, saved session history, dedicated per-category Event Detail tabs (including formatted HTTP request payloads & responses), and one-tap JSON export.
+- **Full Network Payload & Response Inspection:** Captures HTTP request payloads and response bodies (4 KB inline preview, with full text bodies up to 512 KB saved in the local app database for on-demand viewing and full-body export). Toggleable in **Settings → Capture network bodies**.
 - **Optional Root-Detection Avoidance:** Toggle **Settings → Avoid root detection** to help trace apps that refuse to start on rooted devices, while still logging every root or Frida check they attempt.
 - **PC CLI & AI Assistant (MCP) Support:** Run the exact same tracing engine from your computer over USB/ADB or connect an MCP-compatible AI agent to inspect live traces and generate Markdown or JSON reports.
 - **No APK Repackaging:** Attaches cleanly via `frida-server`—your target apps stay untouched.
@@ -107,7 +107,7 @@ Select any combination of profiles before starting a trace:
 | :--- | :--- |
 | **`network`** | HTTP/HTTPS requests, headers, response codes, sockets, and contacted hosts |
 | **`file`** | Java `File`/`Files` operations and native `libc` file opens/accesses |
-| **`crypto`** | Cipher, digest, MAC, key generation, and keystore operations (with keys redacted) |
+| **`crypto`** | Cipher, digest, MAC, key generation, and keystore operations |
 | **`ipc`** | Binder transactions, Intents, Broadcasts, and ContentResolver queries |
 | **`location`** | GPS / network location lookups and listener registrations |
 | **`lifecycle`** | Activity creation, resume, pause, stop, and destroy events |
@@ -148,10 +148,12 @@ All modes (Android app, PC CLI, and MCP) produce the same JSON report structure:
       "category": "network",
       "api": "HttpURLConnection.setRequestProperty",
       "args": {
-        "url": "https://api.example.com/v1?api_key=[REDACTED:TOKEN]",
+        "url": "https://api.example.com/v1/orders",
         "host": "api.example.com",
-        "header": "Authorization",
-        "value": "[REDACTED:AUTHORIZATION]"
+        "method": "POST",
+        "status": "200",
+        "request_body": "{\"item\":\"latte\"}",
+        "response_body": "{\"ok\":true,\"order_id\":\"12345\"}"
       },
       "count": 5
     }
@@ -172,7 +174,7 @@ All modes (Android app, PC CLI, and MCP) produce the same JSON report structure:
 
 ## Privacy & Safety
 
-- **Always-on redaction:** Secret scrubbing runs inside the core engine before events reach the UI, logs, saved sessions, exports, or MCP responses and cannot be disabled.
+- **Local-only storage:** Captured reports and network bodies stay on your device or local machine—FridaScope never uploads telemetry. Handle exported reports carefully since they contain live headers, tokens, and payloads observed during tracing.
 - **Loopback-only transport:** `frida-server`, the local control server, and optional MCP HTTP/SSE endpoints bind strictly to `127.0.0.1`.
 - **Authorized use only:** Use FridaScope only on devices and apps you own or have explicit permission to inspect.
 

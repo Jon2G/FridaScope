@@ -7,9 +7,9 @@ import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.persistence.InMemoryPayloadStore
 import com.fridascope.engine.persistence.SessionStore
-import com.fridascope.engine.redaction.RedactingLogger
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.EngineLogger
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
 import com.fridascope.pccli.adb.AdbClient
@@ -181,7 +181,7 @@ class FridaScopeCli(
         val device = adbClient.resolveDevice(deviceSerial)
         val engine = TraceEngine(
             transport = transportFactory(),
-            logger = RedactingLogger { _, _, _ -> },
+            logger = EngineLogger { _, _, _ -> },
             mode = "pc",
         )
         val apps = adbClient.listInstalledApps(
@@ -252,6 +252,8 @@ class FridaScopeCli(
         var localPort = AdbClient.DEFAULT_FRIDA_PORT
         var directLoopback = false
         var avoidRootDetection = false
+        var captureNetworkBodies = true
+        var includeFullBodies = false
         var quiet = false
 
         var i = 0
@@ -309,6 +311,18 @@ class FridaScopeCli(
                     avoidRootDetection = false
                     i += 1
                 }
+                "--capture-network-bodies" -> {
+                    captureNetworkBodies = true
+                    i += 1
+                }
+                "--no-capture-network-bodies" -> {
+                    captureNetworkBodies = false
+                    i += 1
+                }
+                "--full-bodies" -> {
+                    includeFullBodies = true
+                    i += 1
+                }
                 "--quiet" -> {
                     quiet = true
                     i += 1
@@ -317,6 +331,7 @@ class FridaScopeCli(
                     outLine(
                         "Usage: fridascope-cli trace --package <pkg> [--device <serial>] [--mode spawn|attach] " +
                             "[--profiles network,file,...] [--avoid-root-detection|--no-avoid-root-detection] " +
+                            "[--capture-network-bodies|--no-capture-network-bodies] [--full-bodies] " +
                             "[--duration <sec>] [--out <file.json>] [--sessions-dir <dir>] [--port <localPort>] " +
                             "[--direct-loopback] [--quiet]"
                     )
@@ -351,7 +366,8 @@ class FridaScopeCli(
         }
 
         val store = SessionStore(sessionsDir)
-        val engineLogger = RedactingLogger { level, tag, msg ->
+        val payloadStore = if (includeFullBodies) InMemoryPayloadStore() else null
+        val engineLogger = EngineLogger { level, tag, msg ->
             if (!quiet) {
                 errLine("[$level][$tag] $msg")
             }
@@ -361,6 +377,7 @@ class FridaScopeCli(
             logger = engineLogger,
             mode = if (directLoopback) "standalone" else "pc",
             sessionStore = store,
+            payloadStore = payloadStore,
         )
 
         val doneLatch = CountDownLatch(1)
@@ -394,7 +411,7 @@ class FridaScopeCli(
                 emitSnapshotDelta(engine.state.value)
                 val report = engine.stopTrace()
                 emitSnapshotDelta(engine.state.value)
-                val encoded = engine.exportReportJson()
+                val encoded = engine.exportReportJson(includeFullBodies = includeFullBodies)
                 finalReportJson = encoded
                 if (outFile != null && encoded != null) {
                     writeFileAtomic(outFile, encoded)
@@ -442,6 +459,7 @@ class FridaScopeCli(
                 profiles = profiles,
                 address = address,
                 avoidRootDetection = avoidRootDetection,
+                captureNetworkBodies = captureNetworkBodies,
             )
             if (startResult.isFailure) {
                 val cause = startResult.exceptionOrNull()
@@ -653,7 +671,7 @@ class FridaScopeCli(
         LocalControlServer.validateLoopbackHost(host)
 
         val store = SessionStore(sessionsDir)
-        val engineLogger = RedactingLogger { level, tag, msg ->
+        val engineLogger = EngineLogger { level, tag, msg ->
             errLine("[$level][$tag] $msg")
         }
         val mode = if (directLoopback) "standalone" else "pc"
@@ -834,11 +852,11 @@ class FridaScopeCli(
     }
 
     private fun outLine(line: String) {
-        out.println(SecretRedactor.redactText(line))
+        out.println(line)
     }
 
     private fun errLine(line: String) {
-        err.println(SecretRedactor.redactText(line))
+        err.println(line)
     }
 
     private fun printUsage() {

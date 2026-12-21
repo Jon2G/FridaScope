@@ -14,7 +14,9 @@ import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.SessionMetadata
 import com.fridascope.engine.model.SessionReport
 import com.fridascope.engine.model.SessionStorageStats
+import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.persistence.StoredPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -83,6 +85,12 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _avoidRootDetection = MutableStateFlow(appPreferences.isAvoidRootDetectionEnabled())
     val avoidRootDetection: StateFlow<Boolean> = _avoidRootDetection.asStateFlow()
+
+    private val _captureNetworkBodies = MutableStateFlow(appPreferences.isCaptureNetworkBodiesEnabled())
+    val captureNetworkBodies: StateFlow<Boolean> = _captureNetworkBodies.asStateFlow()
+
+    private val _selectedEventDetail = MutableStateFlow<SelectedEventDetail?>(null)
+    val selectedEventDetail: StateFlow<SelectedEventDetail?> = _selectedEventDetail.asStateFlow()
 
     private val _reportFilter = MutableStateFlow(LiveReportUiFilter())
     val reportFilter: StateFlow<LiveReportUiFilter> = _reportFilter.asStateFlow()
@@ -283,7 +291,38 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _avoidRootDetection.value = enabled
     }
 
-    fun startTrace(avoidRootDetectionOverride: Boolean? = null) {
+    fun setCaptureNetworkBodies(enabled: Boolean) {
+        appPreferences.setCaptureNetworkBodies(enabled)
+        _captureNetworkBodies.value = enabled
+    }
+
+    fun openEventDetail(sessionId: String?, event: TraceEvent) {
+        _selectedEventDetail.value = SelectedEventDetail(sessionId = sessionId, event = event)
+    }
+
+    fun closeEventDetail() {
+        _selectedEventDetail.value = null
+    }
+
+    suspend fun loadFullBody(sessionId: String, bodyId: String): StoredPayload? =
+        withContext(Dispatchers.IO) {
+            runCatching { engine.loadFullBody(sessionId, bodyId) }.getOrNull()
+        }
+
+    suspend fun hasStoredBodies(sessionId: String? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            val effectiveSid = when {
+                !sessionId.isNullOrBlank() -> sessionId
+                _viewingSavedSession.value != null -> _viewingSavedSession.value?.sessionId
+                else -> engine.state.value.sessionId
+            }
+            runCatching { engine.hasStoredBodies(effectiveSid) }.getOrDefault(false)
+        }
+
+    fun startTrace(
+        avoidRootDetectionOverride: Boolean? = null,
+        captureNetworkBodiesOverride: Boolean? = null,
+    ) {
         val pkg = _selectedPackage.value.trim()
         if (pkg.isEmpty()) return
         val mode = _selectedMode.value
@@ -292,6 +331,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
             persistedPreference = _avoidRootDetection.value,
             oneShotOverride = avoidRootDetectionOverride,
         )
+        val captureBodies = captureNetworkBodiesOverride ?: _captureNetworkBodies.value
 
         _viewingSavedSession.value = null
         _frozenSnapshot.value = null
@@ -306,6 +346,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                 attachMode = mode,
                 profiles = profiles,
                 avoidRootDetection = avoidRoot,
+                captureNetworkBodies = captureBodies,
             )
             engine.listRunningProcesses().onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)
@@ -415,11 +456,17 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _reportFilter.update { it.copy(clearedCountMap = emptyMap()) }
     }
 
-    suspend fun resolveExportJson(sessionId: String? = null): String? = withContext(Dispatchers.IO) {
+    suspend fun resolveExportJson(
+        sessionId: String? = null,
+        includeFullBodies: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
         when {
-            !sessionId.isNullOrBlank() -> engine.exportSessionJson(sessionId)
-            _viewingSavedSession.value != null -> engine.exportSessionJson(_viewingSavedSession.value!!.sessionId)
-            else -> engine.exportReportJson()
+            !sessionId.isNullOrBlank() -> engine.exportSessionJson(sessionId, includeFullBodies)
+            _viewingSavedSession.value != null -> engine.exportSessionJson(
+                _viewingSavedSession.value!!.sessionId,
+                includeFullBodies,
+            )
+            else -> engine.exportReportJson(includeFullBodies)
         }
     }
 

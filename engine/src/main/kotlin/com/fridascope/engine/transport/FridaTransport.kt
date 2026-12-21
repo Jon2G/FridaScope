@@ -4,7 +4,7 @@ import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.RunningProcessInfo
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 import kotlinx.serialization.json.Json
 
 interface ActiveTransportSession {
@@ -32,15 +32,15 @@ class JniFridaTransport : FridaTransport {
             ignoreUnknownKeys = true
         }
 
-        internal fun parseAndRedactProcessesJson(rawJson: String): List<RunningProcessInfo> {
+        internal fun parseProcessesJson(rawJson: String): List<RunningProcessInfo> {
             val parsed = json.decodeFromString<List<RunningProcessInfo>>(rawJson)
             return parsed.map { proc ->
                 RunningProcessInfo(
                     pid = proc.pid,
-                    name = SecretRedactor.redactAndTruncate(proc.name, maxLength = 128),
+                    name = TextBounds.truncate(proc.name, maxLength = 128),
                     identifier = proc.identifier
                         ?.takeIf { it.isNotBlank() }
-                        ?.let { SecretRedactor.redactAndTruncate(it, maxLength = 128) },
+                        ?.let { TextBounds.truncate(it, maxLength = 128) },
                 )
             }
         }
@@ -61,7 +61,7 @@ class JniFridaTransport : FridaTransport {
         FridaNativeBridge.validateLoopbackAddress(address)
         FridaNativeBridge.ensureLoaded()
         val rawBytes = FridaNativeBridge.nativeEnumerateRunningProcessesUtf8(address.trim())
-        return parseAndRedactProcessesJson(String(rawBytes, Charsets.UTF_8))
+        return parseProcessesJson(String(rawBytes, Charsets.UTF_8))
     }
 
     override fun startSession(

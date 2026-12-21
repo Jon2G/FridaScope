@@ -3,6 +3,7 @@ export interface FridaScopeConfig {
   noiseFilter?: boolean;
   detections?: boolean;
   avoidRootDetection?: boolean;
+  captureNetworkBodies?: boolean;
 }
 
 declare global {

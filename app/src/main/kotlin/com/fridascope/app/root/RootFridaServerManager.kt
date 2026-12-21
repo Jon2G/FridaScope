@@ -1,8 +1,8 @@
 package com.fridascope.app.root
 
 import com.fridascope.engine.TraceEngine
-import com.fridascope.engine.redaction.RedactingLogger
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.EngineLogger
+import com.fridascope.engine.text.TextBounds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -61,7 +61,7 @@ data class ServerProbeSnapshot(
  */
 class RootFridaServerManager(
     private val engine: TraceEngine,
-    private val logger: RedactingLogger,
+    private val logger: EngineLogger,
     private val commandTimeoutMs: Long = DEFAULT_TIMEOUT_MS,
 ) {
     companion object {
@@ -106,7 +106,7 @@ class RootFridaServerManager(
             if (!probe.rootGranted) {
                 val baseGuide = "Grant root access to FridaScope in KernelSU / Magisk."
                 val detail = if (!probe.rootError.isNullOrBlank()) {
-                    "$baseGuide (${SecretRedactor.redactAndTruncate(probe.rootError, 140)})"
+                    "$baseGuide (${TextBounds.truncate(probe.rootError, 140)})"
                 } else {
                     baseGuide
                 }
@@ -199,7 +199,7 @@ class RootFridaServerManager(
                     append("frida-server ${normServerVer ?: normEngineVer ?: "ready"}")
                     resolvedPid?.let { append(" · PID $it") }
                     probe.pingMessage?.takeIf { it.isNotBlank() }?.let {
-                        append(" · ${SecretRedactor.redactAndTruncate(it, 96)}")
+                        append(" · ${TextBounds.truncate(it, 96)}")
                     }
                 }
                 return ServerDiagnostics(
@@ -216,7 +216,7 @@ class RootFridaServerManager(
 
             if (loopbackListener != null || primaryFridaPid != null) {
                 val errSuffix = probe.pingMessage?.takeIf { it.isNotBlank() }?.let {
-                    ": ${SecretRedactor.redactAndTruncate(it, 120)}"
+                    ": ${TextBounds.truncate(it, 120)}"
                 }.orEmpty()
                 return ServerDiagnostics(
                     kind = ServerHealthKind.ERROR,
@@ -399,7 +399,7 @@ class RootFridaServerManager(
         if (launchResult.timedOut) {
             logger.warn(TAG, "frida-server start command timed out")
         } else if (launchResult.exitCode != 0) {
-            val safeErr = SecretRedactor.redactAndTruncate(launchResult.stderr.ifBlank { launchResult.stdout }, 160)
+            val safeErr = TextBounds.truncate(launchResult.stderr.ifBlank { launchResult.stdout }, 160)
             logger.warn(TAG, "frida-server start exited ${launchResult.exitCode}: $safeErr")
         }
 
@@ -500,7 +500,7 @@ class RootFridaServerManager(
             ShellCommandResult(
                 exitCode = -1,
                 stdout = "",
-                stderr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 160),
+                stderr = TextBounds.truncate(err.message ?: err.javaClass.simpleName, 160),
                 timedOut = false,
             )
         }

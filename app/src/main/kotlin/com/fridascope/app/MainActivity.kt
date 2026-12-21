@@ -27,6 +27,7 @@ import androidx.navigation.compose.rememberNavController
 import com.fridascope.app.service.TraceForegroundService
 import com.fridascope.app.ui.AboutScreen
 import com.fridascope.app.ui.AppSelectorScreen
+import com.fridascope.app.ui.EventDetailScreen
 import com.fridascope.app.ui.FridaScopeTheme
 import com.fridascope.app.ui.LiveReportScreen
 import com.fridascope.app.ui.SettingsScreen
@@ -37,6 +38,7 @@ import java.util.Locale
 private object Routes {
     const val APP_SELECTOR = "app_selector"
     const val LIVE_REPORT = "live_report"
+    const val EVENT_DETAIL = "event_detail"
     const val SETTINGS = "settings"
     const val ABOUT = "about"
 }
@@ -48,6 +50,7 @@ private data class DebugAutomationRequest(
     val profiles: String?,
     val autoStart: Boolean,
     val avoidRootDetectionOverride: Boolean?,
+    val captureNetworkBodiesOverride: Boolean?,
 )
 
 class MainActivity : ComponentActivity() {
@@ -124,6 +127,11 @@ class MainActivity : ComponentActivity() {
         } else {
             null
         }
+        val captureBodiesOverride = if (intent.hasExtra("capture_network_bodies")) {
+            intent.getBooleanExtra("capture_network_bodies", true)
+        } else {
+            null
+        }
 
         if (!autoPkg.isNullOrBlank() ||
             !autoMode.isNullOrBlank() ||
@@ -138,6 +146,7 @@ class MainActivity : ComponentActivity() {
                 profiles = autoProfiles,
                 autoStart = autoStart,
                 avoidRootDetectionOverride = avoidOverride,
+                captureNetworkBodiesOverride = captureBodiesOverride,
             )
         }
     }
@@ -204,7 +213,10 @@ private fun FridaScopeApp(
             navController.navigate(Routes.LIVE_REPORT) {
                 launchSingleTop = true
             }
-            vm.startTrace(avoidRootDetectionOverride = request.avoidRootDetectionOverride)
+            vm.startTrace(
+                avoidRootDetectionOverride = request.avoidRootDetectionOverride,
+                captureNetworkBodiesOverride = request.captureNetworkBodiesOverride,
+            )
         }
     }
 
@@ -238,6 +250,21 @@ private fun FridaScopeApp(
                     navController.navigate(Routes.SETTINGS) {
                         launchSingleTop = true
                     }
+                },
+                onOpenEventDetail = { sessionId, event ->
+                    vm.openEventDetail(sessionId, event)
+                    navController.navigate(Routes.EVENT_DETAIL) {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable(Routes.EVENT_DETAIL) {
+            EventDetailScreen(
+                vm = vm,
+                onBack = {
+                    vm.closeEventDetail()
+                    navController.popBackStack()
                 },
             )
         }

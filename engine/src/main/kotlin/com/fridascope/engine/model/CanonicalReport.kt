@@ -142,6 +142,7 @@ data class EngineSnapshot(
     val attachMode: AttachMode = AttachMode.SPAWN,
     val profiles: Set<HookProfile> = HookProfile.ALL,
     val avoidRootDetection: Boolean = false,
+    val captureNetworkBodies: Boolean = true,
     val events: List<TraceEvent> = emptyList(),
     val summary: SessionSummary = SessionSummary(),
     val detections: List<DetectionRecord> = emptyList(),

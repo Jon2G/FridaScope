@@ -8,7 +8,7 @@ import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
-import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.text.TextBounds
 import com.fridascope.pccli.adb.AdbClient
 import com.fridascope.pccli.adb.AdbDevice
 import com.fridascope.pccli.adb.AdbException
@@ -78,6 +78,8 @@ data class StartTraceRequest(
     val profiles: List<String>? = null,
     @SerialName("avoid_root_detection")
     val avoidRootDetection: Boolean = false,
+    @SerialName("capture_network_bodies")
+    val captureNetworkBodies: Boolean = true,
 )
 
 @Serializable
@@ -169,7 +171,7 @@ internal object HookProfileCatalog {
             description = when (profile) {
                 HookProfile.NETWORK -> "HTTP(S), OkHttp, URLConnection, DNS, WebView, and TLS socket metadata"
                 HookProfile.FILE -> "File streams, SQLite, and SharedPreferences access paths"
-                HookProfile.CRYPTO -> "Cipher, MessageDigest, Mac, KeyStore, and SecretKeySpec metadata (keys redacted)"
+                HookProfile.CRYPTO -> "Cipher, MessageDigest, Mac, KeyStore, and SecretKeySpec metadata"
                 HookProfile.IPC -> "Intents, ContentResolver, BroadcastReceiver, and Binder metadata"
                 HookProfile.LOCATION -> "LocationManager and FusedLocationProvider access metadata"
                 HookProfile.LIFECYCLE -> "Activity, Service, and Application lifecycle transitions"
@@ -491,7 +493,7 @@ class LocalControlServer(
         val payload = HealthResponse(
             status = "ok",
             mode = mode,
-            fridaVersion = SecretRedactor.redactAndTruncate(version, maxLength = 64),
+            fridaVersion = TextBounds.truncate(version, maxLength = 64),
         )
         sendJson(exchange, 200, responseJson.encodeToString(payload))
     }
@@ -612,6 +614,7 @@ class LocalControlServer(
                 profiles = profiles,
                 address = address,
                 avoidRootDetection = req.avoidRootDetection,
+                captureNetworkBodies = req.captureNetworkBodies,
             )
 
             if (startResult.isFailure) {
@@ -620,7 +623,7 @@ class LocalControlServer(
                 activeSessionId = null
                 val cause = startResult.exceptionOrNull()
                 throw IllegalStateException(
-                    SecretRedactor.redactAndTruncate(cause?.message ?: "Failed to start trace", 256),
+                    TextBounds.truncate(cause?.message ?: "Failed to start trace", 256),
                     cause,
                 )
             }
@@ -867,7 +870,7 @@ class LocalControlServer(
     }
 
     private fun sendError(exchange: HttpExchange, statusCode: Int, message: String) {
-        val safeMsg = SecretRedactor.redactAndTruncate(message, maxLength = 256)
+        val safeMsg = TextBounds.truncate(message, maxLength = 256)
         sendJson(exchange, statusCode, responseJson.encodeToString(ErrorResponse(safeMsg)))
     }
 

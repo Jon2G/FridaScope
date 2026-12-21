@@ -45,8 +45,9 @@ if (selected.has("crypto")) {
   installCryptoNativeHooks();
 }
 if (config.avoidRootDetection) {
-  // Defer /proc fd substitution until frida-java-bridge finishes its initial /proc/self/maps bootstrap scan.
-  setProcMaskingArmed(!Java.available);
+  // Arm /proc masking immediately (Frida's own JS thread is already exempted via fridaJsThreadId)
+  // so early native startup /proc/self/maps scans do not race ahead of Java.perform().
+  setProcMaskingArmed(true);
   installRootAvoidanceNativeHooks({
     fileOpenObserver: selected.has("file")
       ? createFileOpenObserver(config.noiseFilter)
@@ -58,6 +59,7 @@ const readyArgs = {
   profiles: config.profiles.join(",") || "none",
   noise_filter: String(config.noiseFilter),
   avoid_root_detection: String(config.avoidRootDetection),
+  capture_network_bodies: String(config.captureNetworkBodies),
   runtime: Java.available ? "frida-java-bridge" : "native-only",
 };
 
@@ -76,7 +78,7 @@ if (Java.available) {
       installLifecycleJavaHooks();
     }
     if (selected.has("network")) {
-      installNetworkJavaHooks();
+      installNetworkJavaHooks(config.captureNetworkBodies);
     }
     if (selected.has("crypto")) {
       installCryptoJavaHooks();
@@ -89,7 +91,6 @@ if (Java.available) {
     }
     if (config.avoidRootDetection) {
       installRootAvoidanceJavaHooks();
-      setProcMaskingArmed(true);
     }
     emitEvent("lifecycle", "FridaScope.ready", readyArgs);
   });

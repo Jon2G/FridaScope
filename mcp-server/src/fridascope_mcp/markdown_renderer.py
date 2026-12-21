@@ -1,4 +1,4 @@
-"""Markdown report renderer derived strictly from canonical redacted engine JSON."""
+"""Markdown report renderer derived strictly from canonical engine JSON."""
 
 from __future__ import annotations
 
@@ -10,10 +10,18 @@ def _escape_cell(value: Any) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
+_MAX_TABLE_ARG_LEN = 160
+
+
 def _format_args(args: Any) -> str:
     if not isinstance(args, Mapping) or not args:
         return "-"
-    parts = [f"{k}={v}" for k, v in args.items()]
+    parts = []
+    for k, v in args.items():
+        text = "" if v is None else str(v)
+        if len(text) > _MAX_TABLE_ARG_LEN:
+            text = text[: _MAX_TABLE_ARG_LEN - 3] + "..."
+        parts.append(f"{k}={text}")
     return _escape_cell(", ".join(parts))
 
 
@@ -22,7 +30,7 @@ def render_report_markdown(
     *,
     max_events: int = 100,
 ) -> str:
-    """Render a human-readable Markdown report strictly from an already-redacted canonical JSON report."""
+    """Render a human-readable Markdown report strictly from a canonical JSON report."""
     if max_events < 1:
         raise ValueError(f"max_events must be >= 1, got {max_events}")
 
@@ -107,7 +115,7 @@ def render_report_markdown(
             )
             lines.append("")
         lines.extend([
-            "| Time (s) | Category | API | Count | Args (Redacted) |",
+            "| Time (s) | Category | API | Count | Args |",
             "| ---: | --- | --- | ---: | --- |",
         ])
         for ev in shown:

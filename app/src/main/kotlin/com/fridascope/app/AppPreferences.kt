@@ -47,10 +47,18 @@ class AppPreferences(
     fun setAvoidRootDetection(enabled: Boolean): Boolean =
         store.putBooleanSync(KEY_AVOID_ROOT_DETECTION, enabled)
 
+    fun isCaptureNetworkBodiesEnabled(): Boolean =
+        store.getBoolean(KEY_CAPTURE_NETWORK_BODIES, DEFAULT_CAPTURE_NETWORK_BODIES)
+
+    fun setCaptureNetworkBodies(enabled: Boolean): Boolean =
+        store.putBooleanSync(KEY_CAPTURE_NETWORK_BODIES, enabled)
+
     companion object {
         const val PREFS_NAME = "fridascope_settings"
         const val KEY_AVOID_ROOT_DETECTION = "avoid_root_detection"
         const val DEFAULT_AVOID_ROOT_DETECTION = true
+        const val KEY_CAPTURE_NETWORK_BODIES = "capture_network_bodies"
+        const val DEFAULT_CAPTURE_NETWORK_BODIES = true
     }
 }
 
