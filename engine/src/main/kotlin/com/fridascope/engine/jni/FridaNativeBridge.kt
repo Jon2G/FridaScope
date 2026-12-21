@@ -1,5 +1,7 @@
 package com.fridascope.engine.jni
 
+import java.io.File
+
 interface NativeSessionCallback {
     fun onScriptMessage(messageJson: String)
     fun onSessionDetached(reason: String, crashSummary: String)
@@ -30,10 +32,32 @@ object FridaNativeBridge {
         if (loaded) return
         synchronized(this) {
             if (!loaded) {
-                System.loadLibrary(LIB_NAME)
+                val explicitPath = resolveExplicitLibraryPath()
+                if (explicitPath != null) {
+                    System.load(explicitPath)
+                } else {
+                    System.loadLibrary(LIB_NAME)
+                }
                 loaded = true
             }
         }
+    }
+
+    internal fun resolveExplicitLibraryPath(
+        propertyValue: String? = System.getProperty("fridascope.jni.path"),
+        envValue: String? = System.getenv("FRIDASCOPE_JNI_PATH"),
+    ): String? {
+        val candidates = listOfNotNull(
+            propertyValue?.trim()?.takeIf { it.isNotEmpty() },
+            envValue?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        for (candidate in candidates) {
+            val file = File(candidate)
+            if (file.isFile) {
+                return file.absolutePath
+            }
+        }
+        return null
     }
 
     fun validateLoopbackAddress(address: String) {

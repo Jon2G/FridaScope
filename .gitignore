@@ -15,4 +15,5 @@ engine/src/main/resources/hooks/*.bundle.js
 .DS_Store
 Thumbs.db
 app/.cxx/
+engine/native/build-*/
 .kotlin/sessions/

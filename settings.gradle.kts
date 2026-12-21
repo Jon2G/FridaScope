@@ -19,3 +19,4 @@ rootProject.name = "FridaScope"
 include(":engine")
 include(":app")
 include(":test-fixture")
+include(":pc-cli")

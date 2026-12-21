@@ -1,24 +1,117 @@
 #include <jni.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <stdatomic.h>
+#endif
+
 #include "frida-core.h"
 
-static JavaVM *g_jvm = NULL;
+#ifdef _WIN32
+typedef CRITICAL_SECTION fs_mutex_t;
+typedef volatile LONG fs_atomic_int;
+
+static INIT_ONCE g_frida_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_frida_once_win32(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    frida_init();
+    return TRUE;
+}
+
+static void ensure_frida_initialized(void) {
+    InitOnceExecuteOnce(&g_frida_init_once, init_frida_once_win32, NULL, NULL);
+}
+
+static inline void fs_mutex_init(fs_mutex_t *m) {
+    InitializeCriticalSection(m);
+}
+
+static inline void fs_mutex_lock(fs_mutex_t *m) {
+    EnterCriticalSection(m);
+}
+
+static inline void fs_mutex_unlock(fs_mutex_t *m) {
+    LeaveCriticalSection(m);
+}
+
+static inline void fs_mutex_destroy(fs_mutex_t *m) {
+    DeleteCriticalSection(m);
+}
+
+static inline void fs_atomic_init(fs_atomic_int *v, LONG initial) {
+    *v = initial;
+}
+
+static inline void fs_atomic_inc(fs_atomic_int *v) {
+    InterlockedIncrement(v);
+}
+
+static inline bool fs_atomic_dec_is_zero(fs_atomic_int *v) {
+    return InterlockedDecrement(v) == 0;
+}
+
+#define fs_strdup _strdup
+#else
+typedef pthread_mutex_t fs_mutex_t;
+typedef atomic_int fs_atomic_int;
+
 static pthread_once_t g_frida_init_once = PTHREAD_ONCE_INIT;
 
 static void init_frida_once(void) {
     frida_init();
 }
 
+static void ensure_frida_initialized(void) {
+    pthread_once(&g_frida_init_once, init_frida_once);
+}
+
+static inline void fs_mutex_init(fs_mutex_t *m) {
+    pthread_mutex_init(m, NULL);
+}
+
+static inline void fs_mutex_lock(fs_mutex_t *m) {
+    pthread_mutex_lock(m);
+}
+
+static inline void fs_mutex_unlock(fs_mutex_t *m) {
+    pthread_mutex_unlock(m);
+}
+
+static inline void fs_mutex_destroy(fs_mutex_t *m) {
+    pthread_mutex_destroy(m);
+}
+
+static inline void fs_atomic_init(fs_atomic_int *v, int initial) {
+    atomic_init(v, initial);
+}
+
+static inline void fs_atomic_inc(fs_atomic_int *v) {
+    atomic_fetch_add_explicit(v, 1, memory_order_relaxed);
+}
+
+static inline bool fs_atomic_dec_is_zero(fs_atomic_int *v) {
+    return atomic_fetch_sub_explicit(v, 1, memory_order_acq_rel) == 1;
+}
+
+#define fs_strdup strdup
+#endif
+
+static JavaVM *g_jvm = NULL;
+
 typedef struct {
-    atomic_int refcount;
-    pthread_mutex_t lock;
+    fs_atomic_int refcount;
+    fs_mutex_t lock;
     bool closing;
     FridaDeviceManager *manager;
     FridaDevice *device;
@@ -35,7 +128,7 @@ typedef struct {
 
 static void handle_ref(NativeSessionHandle *handle) {
     if (handle != NULL) {
-        atomic_fetch_add_explicit(&handle->refcount, 1, memory_order_relaxed);
+        fs_atomic_inc(&handle->refcount);
     }
 }
 
@@ -43,10 +136,10 @@ static void handle_unref(NativeSessionHandle *handle) {
     if (handle == NULL) {
         return;
     }
-    if (atomic_fetch_sub_explicit(&handle->refcount, 1, memory_order_acq_rel) == 1) {
+    if (fs_atomic_dec_is_zero(&handle->refcount)) {
         free(handle->remote_address);
         handle->remote_address = NULL;
-        pthread_mutex_destroy(&handle->lock);
+        fs_mutex_destroy(&handle->lock);
         free(handle);
     }
 }
@@ -142,9 +235,9 @@ static void on_script_message(
     }
 
     handle_ref(handle);
-    pthread_mutex_lock(&handle->lock);
+    fs_mutex_lock(&handle->lock);
     if (handle->closing || handle->callback_ref == NULL || handle->on_message_mid == NULL) {
-        pthread_mutex_unlock(&handle->lock);
+        fs_mutex_unlock(&handle->lock);
         handle_unref(handle);
         return;
     }
@@ -163,7 +256,7 @@ static void on_script_message(
         }
         detach_jni_env(did_attach);
     }
-    pthread_mutex_unlock(&handle->lock);
+    fs_mutex_unlock(&handle->lock);
     handle_unref(handle);
 }
 
@@ -180,9 +273,9 @@ static void on_session_detached(
     }
 
     handle_ref(handle);
-    pthread_mutex_lock(&handle->lock);
+    fs_mutex_lock(&handle->lock);
     if (handle->closing || handle->callback_ref == NULL || handle->on_detached_mid == NULL) {
-        pthread_mutex_unlock(&handle->lock);
+        fs_mutex_unlock(&handle->lock);
         handle_unref(handle);
         return;
     }
@@ -211,7 +304,7 @@ static void on_session_detached(
         }
         detach_jni_env(did_attach);
     }
-    pthread_mutex_unlock(&handle->lock);
+    fs_mutex_unlock(&handle->lock);
     handle_unref(handle);
 }
 
@@ -296,11 +389,11 @@ static void destroy_handle(JNIEnv *env, NativeSessionHandle *handle, bool releas
 
     /* Hold lock while setting closing & clearing callback_ref so no in-flight callback sees a deleted ref. */
     jobject cb_to_delete = NULL;
-    pthread_mutex_lock(&handle->lock);
+    fs_mutex_lock(&handle->lock);
     handle->closing = true;
     cb_to_delete = handle->callback_ref;
     handle->callback_ref = NULL;
-    pthread_mutex_unlock(&handle->lock);
+    fs_mutex_unlock(&handle->lock);
 
     if (release_frida) {
         release_session_and_script(handle);
@@ -337,7 +430,7 @@ static void destroy_handle(JNIEnv *env, NativeSessionHandle *handle, bool releas
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     g_jvm = vm;
-    pthread_once(&g_frida_init_once, init_frida_once);
+    ensure_frida_initialized();
     return JNI_VERSION_1_6;
 }
 
@@ -353,7 +446,7 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeGetFridaVersion(
     jobject thiz
 ) {
     (void)thiz;
-    pthread_once(&g_frida_init_once, init_frida_once);
+    ensure_frida_initialized();
     const gchar *ver = frida_version_string();
     return (*env)->NewStringUTF(env, ver != NULL ? ver : "unknown");
 }
@@ -365,7 +458,7 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativePingServer(
     jstring j_address
 ) {
     (void)thiz;
-    pthread_once(&g_frida_init_once, init_frida_once);
+    ensure_frida_initialized();
 
     if (j_address == NULL) {
         throw_runtime_exception(env, "Remote address must not be null");
@@ -497,7 +590,7 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeEnumerateRunningProcesses
     jstring j_address
 ) {
     (void)thiz;
-    pthread_once(&g_frida_init_once, init_frida_once);
+    ensure_frida_initialized();
 
     if (j_address == NULL) {
         throw_runtime_exception(env, "Remote address must not be null");
@@ -644,7 +737,7 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
     jobject j_callback
 ) {
     (void)thiz;
-    pthread_once(&g_frida_init_once, init_frida_once);
+    ensure_frida_initialized();
 
     if (j_address == NULL || j_package_name == NULL || j_script_source == NULL || j_callback == NULL) {
         throw_runtime_exception(env, "Invalid null argument to nativeStartSession");
@@ -672,9 +765,9 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
         return 0;
     }
 
-    atomic_init(&handle->refcount, 1);
-    pthread_mutex_init(&handle->lock, NULL);
-    handle->remote_address = strdup(address);
+    fs_atomic_init(&handle->refcount, 1);
+    fs_mutex_init(&handle->lock);
+    handle->remote_address = fs_strdup(address);
     handle->callback_ref = (*env)->NewGlobalRef(env, j_callback);
     jclass cb_cls = (*env)->GetObjectClass(env, j_callback);
     handle->on_message_mid = (*env)->GetMethodID(env, cb_cls, "onScriptMessageUtf8", "([B)V");
@@ -849,9 +942,9 @@ Java_com_fridascope_engine_jni_FridaNativeBridge_nativeStartSession(
 
 fail_with_message: {
         /* Detach broken script/session FIRST before resuming/killing any paused spawned target. */
-        pthread_mutex_lock(&handle->lock);
+        fs_mutex_lock(&handle->lock);
         handle->closing = true;
-        pthread_mutex_unlock(&handle->lock);
+        fs_mutex_unlock(&handle->lock);
         release_session_and_script(handle);
 
         if (spawned_and_paused && handle->device != NULL && handle->target_pid != 0) {
