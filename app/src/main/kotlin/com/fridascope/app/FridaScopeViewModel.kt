@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
+class FridaScopeViewModel(application: Application) : AndroidViewModel(application) {
     private val logger = RedactingLogger { level, tag, redactedMessage ->
         when (level) {
             "ERROR" -> Log.e(tag, redactedMessage)
