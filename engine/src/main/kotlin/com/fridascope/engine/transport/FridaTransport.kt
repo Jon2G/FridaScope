@@ -1,0 +1,80 @@
+package com.fridascope.engine.transport
+
+import com.fridascope.engine.jni.FridaNativeBridge
+import com.fridascope.engine.jni.NativeSessionCallback
+import com.fridascope.engine.model.AttachMode
+
+interface ActiveTransportSession {
+    val pid: Int
+    fun postMessage(messageJson: String)
+    fun close()
+}
+
+interface FridaTransport {
+    fun fridaVersion(): String
+    fun pingServer(address: String): String
+    fun startSession(
+        address: String,
+        packageName: String,
+        attachMode: AttachMode,
+        scriptSource: String,
+        callback: NativeSessionCallback,
+    ): ActiveTransportSession
+}
+
+class JniFridaTransport : FridaTransport {
+    override fun fridaVersion(): String {
+        FridaNativeBridge.ensureLoaded()
+        return FridaNativeBridge.nativeGetFridaVersion()
+    }
+
+    override fun pingServer(address: String): String {
+        FridaNativeBridge.validateLoopbackAddress(address)
+        FridaNativeBridge.ensureLoaded()
+        return FridaNativeBridge.nativePingServer(address.trim())
+    }
+
+    override fun startSession(
+        address: String,
+        packageName: String,
+        attachMode: AttachMode,
+        scriptSource: String,
+        callback: NativeSessionCallback,
+    ): ActiveTransportSession {
+        FridaNativeBridge.validateLoopbackAddress(address)
+        require(packageName.isNotBlank()) { "Target package name must not be blank" }
+        FridaNativeBridge.ensureLoaded()
+
+        val handle = FridaNativeBridge.nativeStartSession(
+            address = address.trim(),
+            packageName = packageName.trim(),
+            spawnMode = attachMode == AttachMode.SPAWN,
+            scriptSource = scriptSource,
+            callback = callback,
+        )
+        require(handle != 0L) { "Native Frida bridge returned a null session handle" }
+        val pid = FridaNativeBridge.nativeGetSessionPid(handle)
+        return JniActiveSession(handle, pid)
+    }
+
+    private class JniActiveSession(
+        private var handle: Long,
+        override val pid: Int,
+    ) : ActiveTransportSession {
+        @Synchronized
+        override fun postMessage(messageJson: String) {
+            if (handle != 0L) {
+                FridaNativeBridge.nativePostMessage(handle, messageJson)
+            }
+        }
+
+        @Synchronized
+        override fun close() {
+            if (handle != 0L) {
+                val toClose = handle
+                handle = 0L
+                FridaNativeBridge.nativeStopSession(toClose)
+            }
+        }
+    }
+}

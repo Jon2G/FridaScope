@@ -1,0 +1,16 @@
+{
+  "name": "fridascope-hooks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Frida 17 self-contained JS hook profiles with bundled frida-java-bridge",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "buffer": "^6.0.3",
+    "frida-java-bridge": "^7.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

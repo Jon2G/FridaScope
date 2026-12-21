@@ -1,0 +1,17 @@
+.gradle/
+build/
+**/build/
+.idea/
+*.iml
+local.properties
+.frida-devkit/
+engine/hooks/node_modules/
+engine/src/main/resources/hooks/*.bundle.js
+*.apk
+*.aab
+*.jks
+*.keystore
+.DS_Store
+Thumbs.db
+app/.cxx/
+.kotlin/sessions/

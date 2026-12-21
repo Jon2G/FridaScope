@@ -1,0 +1,357 @@
+package com.fridascope.engine
+
+import com.fridascope.engine.aggregation.EventAggregator
+import com.fridascope.engine.detection.DetectionObserver
+import com.fridascope.engine.hooks.HookAssetLoader
+import com.fridascope.engine.jni.NativeSessionCallback
+import com.fridascope.engine.model.AttachMode
+import com.fridascope.engine.model.EngineSnapshot
+import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.SessionReport
+import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.redaction.RedactingLogger
+import com.fridascope.engine.redaction.SecretRedactor
+import com.fridascope.engine.transport.ActiveTransportSession
+import com.fridascope.engine.transport.FridaTransport
+import com.fridascope.engine.transport.JniFridaTransport
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
+
+class TraceEngine(
+    private val transport: FridaTransport = JniFridaTransport(),
+    private val logger: RedactingLogger = RedactingLogger(),
+    private val mode: String = "standalone",
+    private val scriptLoader: (HookProfile) -> String = HookAssetLoader::loadProfileScript,
+    private val clockNanos: () -> Long = System::nanoTime,
+    private val nowIsoProvider: () -> String = {
+        DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(Instant.now().atOffset(ZoneOffset.UTC))
+    },
+    maxUniqueRows: Int = EventAggregator.DEFAULT_MAX_UNIQUE_ROWS,
+) {
+    companion object {
+        const val DEFAULT_FRIDA_ADDRESS = "127.0.0.1:27042"
+        private const val TAG = "FridaScopeEngine"
+    }
+
+    private val json = Json {
+        prettyPrint = true
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    private val aggregator = EventAggregator(maxUniqueRows = maxUniqueRows)
+    private val detections = DetectionObserver()
+    private val lock = Any()
+
+    private val _state = MutableStateFlow(EngineSnapshot())
+    val state: StateFlow<EngineSnapshot> = _state.asStateFlow()
+
+    private var activeSession: ActiveTransportSession? = null
+    private var currentSessionId: String? = null
+    private var currentPackage: String = ""
+    private var currentStartedAt: String = ""
+    private var currentAttachMode: AttachMode = AttachMode.SPAWN
+    private var startedAtNanos: Long = 0L
+
+    @Volatile
+    private var pendingDisposeAck: CountDownLatch? = null
+
+    fun pingServer(address: String = DEFAULT_FRIDA_ADDRESS): Result<String> = runCatching {
+        transport.pingServer(address)
+    }
+
+    fun fridaVersion(): Result<String> = runCatching {
+        transport.fridaVersion()
+    }
+
+    fun startTrace(
+        packageName: String,
+        attachMode: AttachMode = AttachMode.SPAWN,
+        profile: HookProfile = HookProfile.BASIC,
+        address: String = DEFAULT_FRIDA_ADDRESS,
+    ): Result<String> {
+        val trimmedPkg = packageName.trim()
+        if (trimmedPkg.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Target package name must not be blank"))
+        }
+
+        val previousSession = detachActiveSessionLocked()
+        closeSessionSafely(previousSession)
+
+        val sessionId = UUID.randomUUID().toString()
+        val startedIso = nowIsoProvider()
+        synchronized(lock) {
+            currentSessionId = sessionId
+            currentPackage = trimmedPkg
+            currentStartedAt = startedIso
+            currentAttachMode = attachMode
+            startedAtNanos = clockNanos()
+            aggregator.clear()
+            detections.clear()
+
+            _state.value = EngineSnapshot(
+                status = TraceStatus.CONNECTING,
+                sessionId = sessionId,
+                packageName = trimmedPkg,
+                attachMode = attachMode,
+            )
+        }
+
+        return runCatching {
+            val scriptSource = scriptLoader(profile)
+            val callback = object : NativeSessionCallback {
+                override fun onScriptMessage(messageJson: String) {
+                    handleFridaMessage(sessionId, messageJson)
+                }
+
+                override fun onSessionDetached(reason: String, crashSummary: String) {
+                    handleSessionDetached(sessionId, reason, crashSummary)
+                }
+            }
+
+            // Never hold `lock` across blocking JNI calls: Frida's GLib thread may emit
+            // onScriptMessage/onSessionDetached synchronously during frida_script_load_sync.
+            val session = transport.startSession(
+                address = address,
+                packageName = trimmedPkg,
+                attachMode = attachMode,
+                scriptSource = scriptSource,
+                callback = callback,
+            )
+
+            var superseded = false
+            synchronized(lock) {
+                if (currentSessionId == sessionId && _state.value.status == TraceStatus.CONNECTING) {
+                    activeSession = session
+                    logger.info(TAG, "Started session $sessionId for $trimmedPkg (pid=${session.pid}, mode=$attachMode)")
+                    publishSnapshot(TraceStatus.RUNNING, pid = session.pid, error = null)
+                } else {
+                    superseded = true
+                }
+            }
+            if (superseded) {
+                closeSessionSafely(session)
+            }
+            sessionId
+        }.onFailure { err ->
+            val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
+            synchronized(lock) {
+                if (currentSessionId == sessionId) {
+                    detections.recordStartError(elapsedSeconds(), safeErr)
+                    logger.error(TAG, "Start trace failed for $trimmedPkg: $safeErr")
+                    publishSnapshot(TraceStatus.ERROR, pid = null, error = safeErr)
+                }
+            }
+        }
+    }
+
+    fun stopTrace(): SessionReport? {
+        val toClose = detachActiveSessionLocked()
+        closeSessionSafely(toClose)
+        return synchronized(lock) {
+            val report = buildReportLocked()
+            if (currentSessionId != null) {
+                publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
+            }
+            report
+        }
+    }
+
+    fun currentReport(): SessionReport? = synchronized(lock) {
+        buildReportLocked()
+    }
+
+    fun exportReportJson(): String? = synchronized(lock) {
+        buildReportLocked()?.let { json.encodeToString(it) }
+    }
+
+    private fun detachActiveSessionLocked(): ActiveTransportSession? = synchronized(lock) {
+        val session = activeSession
+        activeSession = null
+        session
+    }
+
+    private fun closeSessionSafely(session: ActiveTransportSession?) {
+        if (session == null) return
+        val ackLatch = CountDownLatch(1)
+        pendingDisposeAck = ackLatch
+        runCatching {
+            session.postMessage("""{"type":"fridascope:dispose"}""")
+            ackLatch.await(200, TimeUnit.MILLISECONDS)
+        }
+        pendingDisposeAck = null
+        runCatching { session.close() }
+    }
+
+    private fun handleFridaMessage(sessionId: String, rawMessageJson: String) {
+        synchronized(lock) {
+            if (currentSessionId != sessionId) return
+            runCatching {
+                val root = json.parseToJsonElement(rawMessageJson).jsonObject
+                when (root["type"]?.jsonPrimitive?.contentOrNull) {
+                    "send" -> {
+                        val payload = root["payload"] ?: return
+                        handleSendPayloadLocked(payload)
+                    }
+                    "error" -> {
+                        val desc = root["description"]?.jsonPrimitive?.contentOrNull
+                            ?: root["stack"]?.jsonPrimitive?.contentOrNull
+                            ?: "Frida script runtime error"
+                        detections.recordScriptError(elapsedSeconds(), desc)
+                        logger.warn(TAG, "Frida script error: $desc")
+                    }
+                    "log" -> {
+                        val logText = root["payload"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        logger.info(TAG, "agent: $logText")
+                    }
+                }
+                publishSnapshot(_state.value.status, pid = activeSession?.pid, error = _state.value.lastError)
+            }.onFailure { parseErr ->
+                val safeErr = SecretRedactor.redactAndTruncate(parseErr.message ?: "malformed message", 256)
+                logger.warn(TAG, "Dropped malformed Frida message: $safeErr")
+            }
+        }
+    }
+
+    private fun handleSendPayloadLocked(payload: JsonElement) {
+        val obj = payload as? JsonObject ?: return
+        when (obj["kind"]?.jsonPrimitive?.contentOrNull) {
+            "event" -> ingestSingleEventLocked(obj)
+            "batch" -> {
+                val items = obj["events"]?.jsonArray ?: return
+                for (item in items) {
+                    (item as? JsonObject)?.let { ingestSingleEventLocked(it) }
+                }
+            }
+            "detection" -> {
+                val detKind = obj["detection_kind"]?.jsonPrimitive?.contentOrNull ?: "probe"
+                val signal = obj["signal"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val detail = obj["detail"]?.jsonPrimitive?.contentOrNull ?: ""
+                detections.recordProbe(elapsedSeconds(), detKind, signal, detail)
+            }
+            "warning" -> {
+                val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "hook warning"
+                logger.warn(TAG, "hook warning: $msg")
+            }
+            "dispose-ack" -> {
+                pendingDisposeAck?.countDown()
+            }
+        }
+    }
+
+    private fun ingestSingleEventLocked(obj: JsonObject) {
+        val category = SecretRedactor.redactAndTruncate(
+            obj["category"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            maxLength = 64,
+        )
+        val api = SecretRedactor.redactAndTruncate(
+            obj["api"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            maxLength = 128,
+        )
+        val rawArgsObj = obj["args"] as? JsonObject
+        val rawArgs = LinkedHashMap<String, String>()
+        if (rawArgsObj != null) {
+            for ((k, v) in rawArgsObj) {
+                rawArgs[k] = when (v) {
+                    is JsonPrimitive -> v.content
+                    else -> v.toString()
+                }
+            }
+        }
+        val redactedArgs = SecretRedactor.redactArgs(rawArgs)
+        val eventTime = obj["t"]?.jsonPrimitive?.doubleOrNull
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: elapsedSeconds()
+
+        aggregator.record(
+            timestampSeconds = roundMillis(eventTime),
+            category = category,
+            api = api,
+            redactedArgs = redactedArgs,
+        )
+    }
+
+    private fun handleSessionDetached(sessionId: String, reason: String, crashSummary: String) {
+        val toClose: ActiveTransportSession?
+        synchronized(lock) {
+            if (currentSessionId != sessionId) return
+            detections.recordDetach(elapsedSeconds(), reason, crashSummary)
+            toClose = activeSession
+            activeSession = null
+            val safeReason = SecretRedactor.redactAndTruncate(reason, 128)
+            logger.warn(TAG, "Session $sessionId detached: $safeReason")
+            publishSnapshot(TraceStatus.STOPPED, pid = null, error = null)
+        }
+        if (toClose != null) {
+            // Release native handles off Frida's GLib callback thread to avoid signal re-entrancy.
+            Thread({ runCatching { toClose.close() } }, "fridascope-native-cleanup").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun buildReportLocked(): SessionReport? {
+        val sid = currentSessionId ?: return null
+        return SessionReport(
+            sessionId = sid,
+            packageName = currentPackage,
+            startedAt = currentStartedAt,
+            events = aggregator.events(),
+            summary = aggregator.summary(),
+            detections = detections.snapshot(),
+            droppedEvents = aggregator.droppedEvents(),
+            mode = mode,
+        )
+    }
+
+    private fun publishSnapshot(status: TraceStatus, pid: Int?, error: String?) {
+        val report = buildReportLocked()
+        // Avoid O(N) pretty-print JSON serialization on Frida's GLib thread during active streaming;
+        // serialize only when stopped/errored (or on-demand via exportReportJson()).
+        val serializedReport = if (status == TraceStatus.STOPPED || status == TraceStatus.ERROR) {
+            report?.let { json.encodeToString(it) }
+        } else {
+            null
+        }
+        _state.value = EngineSnapshot(
+            status = status,
+            sessionId = currentSessionId,
+            packageName = currentPackage,
+            pid = pid,
+            attachMode = currentAttachMode,
+            events = report?.events ?: emptyList(),
+            summary = report?.summary ?: com.fridascope.engine.model.SessionSummary(),
+            detections = report?.detections ?: emptyList(),
+            droppedEvents = report?.droppedEvents ?: 0,
+            lastError = error,
+            reportJson = serializedReport,
+        )
+    }
+
+    private fun elapsedSeconds(): Double {
+        val delta = (clockNanos() - startedAtNanos).coerceAtLeast(0L)
+        return roundMillis(delta / 1_000_000_000.0)
+    }
+
+    private fun roundMillis(seconds: Double): Double =
+        (seconds * 1000.0).roundToLong() / 1000.0
+}
