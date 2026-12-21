@@ -211,7 +211,7 @@ class TraceEngine(
                     val exec = checkpointExecutor
                     checkpointExecutor = null
                     detections.recordStartError(elapsedSeconds(), safeErr)
-                    logger.error(TAG, "Start trace failed for $trimmedPkg: $safeErr")
+                    logger.error(TAG, "Start trace failed for $trimmedPkg", err)
                     publishSnapshot(TraceStatus.ERROR, pid = null, error = safeErr)
                     exec
                 } else {
@@ -339,8 +339,7 @@ class TraceEngine(
         synchronized(persistLock) {
             val savedFile = runCatching { store.saveAtomic(report) }
                 .onFailure { err ->
-                    val safeErr = SecretRedactor.redactAndTruncate(err.message ?: err.javaClass.simpleName, 256)
-                    logger.error(TAG, "Final session save failed for $sessionId: $safeErr")
+                    logger.error(TAG, "Final session save failed for $sessionId", err)
                 }
                 .getOrNull() ?: return
 
@@ -376,15 +375,26 @@ class TraceEngine(
                         handleSendPayloadLocked(payload)
                     }
                     "error" -> {
-                        val desc = root["description"]?.jsonPrimitive?.contentOrNull
-                            ?: root["stack"]?.jsonPrimitive?.contentOrNull
-                            ?: "Frida script runtime error"
-                        detections.recordScriptError(elapsedSeconds(), desc)
+                        val desc = root["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val stack = root["stack"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val combined = when {
+                            desc.isNotEmpty() && stack.isNotEmpty() && !stack.contains(desc) -> "$desc | $stack"
+                            stack.isNotEmpty() -> stack
+                            desc.isNotEmpty() -> desc
+                            else -> "Frida script runtime error"
+                        }
+                        val safeDetail = SecretRedactor.redactAndTruncate(combined, maxLength = 256)
+                        detections.recordScriptError(elapsedSeconds(), safeDetail)
                         dirtyVersion += 1L
-                        logger.warn(TAG, "Frida script error: $desc")
+                        logger.warn(TAG, "Frida script error: $safeDetail")
                     }
                     "log" -> {
-                        val logText = root["payload"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val payloadEl = root["payload"]
+                        val logText = when (payloadEl) {
+                            is JsonPrimitive -> payloadEl.content
+                            null -> ""
+                            else -> payloadEl.toString()
+                        }
                         logger.info(TAG, "agent: $logText")
                     }
                 }

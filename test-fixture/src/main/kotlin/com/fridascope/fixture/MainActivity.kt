@@ -20,6 +20,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.Executors
@@ -52,6 +53,11 @@ class MainActivity : Activity() {
             setOnClickListener { runFullFixture() }
         }
 
+        val canarySuiteButton = Button(this).apply {
+            text = "Run Phase 3 Canary Suite"
+            setOnClickListener { runPhase3CanarySuite() }
+        }
+
         val burstButton = Button(this).apply {
             text = "Run 2,000-Call Burst Test"
             setOnClickListener { runBurstTest(DEFAULT_BURST_COUNT) }
@@ -82,6 +88,7 @@ class MainActivity : Activity() {
             setPadding(48, 72, 48, 48)
             addView(statusView)
             addView(fullFixtureButton)
+            addView(canarySuiteButton)
             addView(burstButton)
             addView(smokeButton)
             addView(secondActivityButton)
@@ -105,11 +112,13 @@ class MainActivity : Activity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        val runCanary = intent.getBooleanExtra("run_canary_suite", false)
         val runFull = intent.getBooleanExtra("run_full_fixture", false)
         val burstCount = intent.getIntExtra("burst_count", 0)
         val autoRun = intent.getBooleanExtra("auto_run", false)
 
         when {
+            runCanary -> runPhase3CanarySuite()
             runFull -> runFullFixture(followedByBurstCount = burstCount.coerceAtLeast(0))
             burstCount > 0 -> runBurstTest(burstCount)
             autoRun -> runSmokeBatch(intent.getIntExtra("iterations", 5))
@@ -326,6 +335,106 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun runPhase3CanarySuite() {
+        executor.execute {
+            runOnUiThreadSafe {
+                statusView.text = "Running Phase 3 Canary Suite (4 surfaces)..."
+            }
+
+            val port = awaitLoopbackPort()
+            val httpOk = if (port != 0) runCanaryHttpSurface(port) else false
+            val rawSocketOk = if (port != 0) runCanaryRawSocketSurface(port) else false
+            val cipherOk = runCanaryCipherSurface()
+            val intentOk = runCanaryIntentSurface()
+
+            val passed = listOf(httpOk, rawSocketOk, cipherOk, intentOk).count { it }
+            runOnUiThreadSafe {
+                statusView.text = buildString {
+                    appendLine("Phase 3 Canary Suite Complete ($passed/4 surfaces)")
+                    append("http=$httpOk | rawSocket=$rawSocketOk | cipher=$cipherOk | intent=$intentOk")
+                }
+            }
+        }
+    }
+
+    private fun runCanaryHttpSurface(port: Int): Boolean {
+        return try {
+            val url = URL("http://127.0.0.1:$port/api/canary?jwt=$CANARY_JWT&api_key=$CANARY_AUTH")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2000
+                readTimeout = 2000
+                setRequestProperty("Authorization", "Bearer $CANARY_AUTH")
+                setRequestProperty("Cookie", "session=$CANARY_COOKIE; theme=dark")
+                setRequestProperty("X-Auth-Token", CANARY_JWT)
+            }
+            val code = conn.responseCode
+            runCatching { conn.inputStream?.use { it.readBytes() } }
+            conn.disconnect()
+            code == 200
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun runCanaryRawSocketSurface(port: Int): Boolean {
+        return try {
+            val rawRequest = (
+                "GET /api/canary-raw HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:$port\r\n" +
+                    "Authorization: Bearer $CANARY_AUTH\r\n" +
+                    "Cookie: sid=$CANARY_COOKIE\r\n" +
+                    "X-Custom-Token: $CANARY_JWT\r\n" +
+                    "Connection: close\r\n" +
+                    "\r\n"
+                ).toByteArray(Charsets.UTF_8)
+
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 2000
+                socket.getOutputStream().apply {
+                    write(rawRequest)
+                    flush()
+                }
+                val responseBytes = socket.getInputStream().readBytes()
+                responseBytes.isNotEmpty()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun runCanaryCipherSurface(): Boolean {
+        return try {
+            val keySpec = SecretKeySpec(CANARY_AES_KEY_16.toByteArray(Charsets.UTF_8), "AES")
+            val ivSpec = IvParameterSpec(CANARY_AES_IV_16.toByteArray(Charsets.UTF_8))
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
+            val encrypted = cipher.doFinal("fridascope-phase3-canary".toByteArray(Charsets.UTF_8))
+            encrypted.isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun runCanaryIntentSurface(): Boolean {
+        return try {
+            val nestedBundle = Bundle().apply {
+                putString("token", CANARY_AUTH)
+                putString("secret_key", CANARY_KEY)
+            }
+            val canaryIntent = Intent("com.fridascope.fixture.CANARY")
+                .setPackage(packageName)
+                .putExtra("Authorization", "Bearer $CANARY_AUTH")
+                .putExtra("Cookie", "sid=$CANARY_COOKIE")
+                .putExtra("com.fridascope.fixture.AUTH_TOKEN", CANARY_JWT)
+                .putExtra("nested_creds", nestedBundle)
+            sendBroadcast(canaryIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun runBurstTest(totalCalls: Int) {
         val targetCalls = totalCalls.coerceAtLeast(1)
         executor.execute {
@@ -419,5 +528,11 @@ class MainActivity : Activity() {
 
     companion object {
         private const val DEFAULT_BURST_COUNT = 2000
+        private const val CANARY_AUTH = "CANARY_AUTH_991"
+        private const val CANARY_COOKIE = "CANARY_COOKIE_992"
+        private const val CANARY_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnk5OTMifQ.Y2FuYXJ5OTkzX3NpZw"
+        private const val CANARY_KEY = "CANARY_KEY_994"
+        private const val CANARY_AES_KEY_16 = "CANARY_KEY_994__"
+        private const val CANARY_AES_IV_16 = "0123456789abcdef"
     }
 }

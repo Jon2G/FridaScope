@@ -2,6 +2,7 @@ package com.fridascope.engine.aggregation
 
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
+import com.fridascope.engine.redaction.SecretRedactor
 import java.net.URI
 
 /**
@@ -95,9 +96,10 @@ class EventAggregator(
     private fun extractHost(args: Map<String, String>): String? {
         val explicitHost = args["host"]?.trim()?.takeIf { it.isNotEmpty() }
         if (explicitHost != null) {
-            return explicitHost
+            return SecretRedactor.redactAndTruncate(explicitHost, maxLength = 256)
         }
         val url = args["url"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull()
+        val parsedHost = runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: return null
+        return SecretRedactor.redactAndTruncate(parsedHost, maxLength = 256)
     }
 }

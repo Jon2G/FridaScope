@@ -1,6 +1,7 @@
 package com.fridascope.engine.redaction
 
 import java.util.Locale
+import kotlin.math.ln
 
 /**
  * Mandatory engine-level secret redactor.
@@ -50,8 +51,20 @@ object SecretRedactor {
         pattern = """(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*""",
     )
 
-    private val inlineHeaderRegex = Regex(
-        pattern = """(?m)(?<!["'])\b([A-Za-z][A-Za-z0-9_-]{1,63})\s*:\s*(?!\[REDACTED:)[^\r\n]+""",
+    private val urlUserInfoRegex = Regex(
+        pattern = """(?i)\b((?:https?|wss?|ftp)://[^/\s:@]+:)(?!\[REDACTED:)([^/\s@]+)(@)""",
+    )
+
+    private val headerPrefixRegex = Regex(
+        pattern = """(?<!["'])\b([A-Za-z][A-Za-z0-9_-]{1,63})\s*:\s*""",
+    )
+
+    private val nonLineBreakRegex = Regex(
+        pattern = """[^\r\n]+""",
+    )
+
+    private val bundleKeyValueRegex = Regex(
+        pattern = """(\[\{|,\s*)([A-Za-z0-9_.-]{1,128})(=)(?!\[REDACTED:)(?!Bundle\[)((?:(?!,\s*[A-Za-z0-9_.-]+=)[^}\]\r\n])+)""",
     )
 
     private val lineKeyValueRegex = Regex(
@@ -59,15 +72,23 @@ object SecretRedactor {
     )
 
     private val inlineKeyValueRegex = Regex(
-        pattern = """(^|[?&#\s,;{\[(])([A-Za-z0-9_.-]{1,128})(=)(?!\[REDACTED:)([^&#\s,;}\])"]+)""",
+        pattern = """(^|[?&#\s,;{\[(])([A-Za-z0-9_.-]{1,128})(=)(?!\[REDACTED:)((?:(?i)(?:Bearer|Basic|Digest)\s+)?[^&#\s,;}\])"]+)""",
+    )
+
+    private val urlEncodedKeyValueRegex = Regex(
+        pattern = """(?i)(^|[?&#\s,;{\[(]|%(?:3F|26|23|20|3B|2C|0A|0D)|%25(?:3F|26|23))([A-Za-z0-9_.-]{1,128})(%3D|%253D)(?!\[REDACTED:)((?:(?!%(?:26|23|0A|0D)|%25(?:26|23))[^&#\s,;}\])"])+)""",
     )
 
     private val jsonFieldRegex = Regex(
         pattern = """(")([A-Za-z0-9_.-]{1,128})("\s*:\s*")((?:\\.|[^"\r\n])*)("?)""",
     )
 
+    private val escapedJsonFieldRegex = Regex(
+        pattern = """(\\")([A-Za-z0-9_.-]{1,128})(\\"\s*:\s*\\")((?:\\\\.|[^"\\\r\n])*)(\\"?)""",
+    )
+
     private val bearerSchemeRegex = Regex(
-        pattern = """(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]+""",
+        pattern = """(?i)\b(Bearer|Basic|Digest)(?:\s+|%20)(?:(?!%(?:26|23|0A|0D))[A-Za-z0-9._~+/=%-])+""",
     )
 
     private val jwtRegex = Regex(
@@ -76,6 +97,22 @@ object SecretRedactor {
 
     private val truncatedJwtPrefixRegex = Regex(
         pattern = """\beyJ[A-Za-z0-9_-]{8,}\.\.\.""",
+    )
+
+    private val truncatedJwtHeaderRegex = Regex(
+        pattern = """\beyJ(?:hbGci|0eXAi)[A-Za-z0-9_-]{4,}""",
+    )
+
+    private val knownProviderSecretRegex = Regex(
+        pattern = """\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{35}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,})\b""",
+    )
+
+    private val uuidRegex = Regex(
+        pattern = """^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$""",
+    )
+
+    private val contextHighEntropyRegex = Regex(
+        pattern = """(?i)\b(auth|credential|credentials|cred|oauth|sso|hmac|x-auth[a-z0-9_-]*|x-cred[a-z0-9_-]*|x-sign[a-z0-9_-]*|x-signature[a-z0-9_-]*|x-verify[a-z0-9_-]*|x-hmac[a-z0-9_-]*)\s*([:=])\s*(?!\[REDACTED:)([A-Za-z0-9+/=_-]{24,512})""",
     )
 
     private val descriptorKeyNames = setOf(
@@ -150,15 +187,48 @@ object SecretRedactor {
         }
     }
 
+    /**
+     * Formats and redacts a Throwable's message, cause, and top stack frames before hitting any sink.
+     */
+    fun redactThrowable(
+        throwable: Throwable,
+        maxFrames: Int = 6,
+        maxLength: Int = 512,
+    ): String {
+        val parts = ArrayList<String>(maxFrames + 2)
+        val typeName = throwable.javaClass.name
+        val msg = throwable.message?.let { redactText(it) }
+        parts.add(if (msg.isNullOrBlank()) typeName else "$typeName: $msg")
+        for (frame in throwable.stackTrace.take(maxFrames)) {
+            parts.add("at ${frame.className}.${frame.methodName}(${frame.fileName ?: "Unknown"}:${frame.lineNumber})")
+        }
+        val cause = throwable.cause
+        if (cause != null && cause !== throwable) {
+            val causeMsg = cause.message?.let { redactText(it) }
+            parts.add(
+                if (causeMsg.isNullOrBlank()) {
+                    "Caused by: ${cause.javaClass.name}"
+                } else {
+                    "Caused by: ${cause.javaClass.name}: $causeMsg"
+                }
+            )
+        }
+        return redactAndTruncate(parts.joinToString(" | "), maxLength = maxLength)
+    }
+
     fun redactText(raw: String): String {
         if (raw.isEmpty()) return raw
         var out = raw
         out = pemCompletePrivateKeyRegex.replace(out, MARKER_CRYPTO_KEY)
         out = pemUnterminatedPrivateKeyRegex.replace(out, MARKER_CRYPTO_KEY)
-        out = inlineHeaderRegex.replace(out) { m ->
-            val headerName = m.groupValues[1]
-            val marker = markerForKeyName(headerName)
-            if (marker != null) "$headerName: $marker" else m.value
+        out = urlUserInfoRegex.replace(out) { m -> "${m.groupValues[1]}$MARKER_SECRET${m.groupValues[3]}" }
+        out = redactInlineHeaders(out)
+        if (out.contains("[{")) {
+            out = bundleKeyValueRegex.replace(out) { m ->
+                val key = m.groupValues[2]
+                val marker = markerForKeyName(key)
+                if (marker != null) "${m.groupValues[1]}$key=$marker" else m.value
+            }
         }
         out = lineKeyValueRegex.replace(out) { m ->
             val key = m.groupValues[2]
@@ -169,6 +239,13 @@ object SecretRedactor {
             val key = m.groupValues[2]
             val marker = markerForKeyName(key)
             if (marker != null) "${m.groupValues[1]}$key=$marker" else m.value
+        }
+        if (out.contains('%')) {
+            out = urlEncodedKeyValueRegex.replace(out) { m ->
+                val key = m.groupValues[2]
+                val marker = markerForKeyName(key)
+                if (marker != null) "${m.groupValues[1]}$key${m.groupValues[3]}$marker" else m.value
+            }
         }
         out = jsonFieldRegex.replace(out) { m ->
             val key = m.groupValues[2]
@@ -185,10 +262,98 @@ object SecretRedactor {
                 }
             }
         }
+        if (out.contains("\\\"")) {
+            out = escapedJsonFieldRegex.replace(out) { m ->
+                val key = m.groupValues[2]
+                val currentVal = m.groupValues[4]
+                if (currentVal.startsWith("[REDACTED:")) {
+                    m.value
+                } else {
+                    val marker = markerForKeyName(key)
+                    if (marker != null) {
+                        val closingQuote = m.groupValues[5]
+                        "${m.groupValues[1]}$key${m.groupValues[3]}$marker$closingQuote"
+                    } else {
+                        m.value
+                    }
+                }
+            }
+        }
         out = bearerSchemeRegex.replace(out, MARKER_AUTHORIZATION)
         out = jwtRegex.replace(out, MARKER_TOKEN)
         out = truncatedJwtPrefixRegex.replace(out, "$MARKER_TOKEN...")
+        out = truncatedJwtHeaderRegex.replace(out, MARKER_TOKEN)
+        out = knownProviderSecretRegex.replace(out, MARKER_TOKEN)
+        out = contextHighEntropyRegex.replace(out) { m ->
+            val candidate = m.groupValues[3]
+            if (isHighEntropySecret(candidate)) {
+                "${m.groupValues[1]}${m.groupValues[2]}$MARKER_TOKEN"
+            } else {
+                m.value
+            }
+        }
         return out
+    }
+
+    private fun redactInlineHeaders(input: String): String {
+        if (!input.contains(':')) return input
+        return nonLineBreakRegex.replace(input) { lineMatch ->
+            val line = lineMatch.value
+            if (!line.contains(':')) return@replace line
+            var replacement: String? = null
+            for (m in headerPrefixRegex.findAll(line)) {
+                val headerName = m.groupValues[1]
+                val marker = markerForKeyName(headerName) ?: continue
+                val valueStart = m.range.last + 1
+                if (valueStart >= line.length) continue
+                val valueRemainder = line.substring(valueStart)
+                if (valueRemainder.startsWith("[REDACTED:")) continue
+                replacement = line.substring(0, m.range.first) + "$headerName: $marker"
+                break
+            }
+            replacement ?: line
+        }
+    }
+
+    private fun isHighEntropySecret(value: String): Boolean {
+        if (value.length < 24 || uuidRegex.matches(value)) return false
+        var hasUpper = false
+        var hasLower = false
+        var hasDigit = false
+        var hasSymbol = false
+        var allHex = true
+        val freq = HashMap<Char, Int>()
+        for (ch in value) {
+            freq[ch] = (freq[ch] ?: 0) + 1
+            when {
+                ch in 'A'..'Z' -> {
+                    hasUpper = true
+                    if (ch > 'F') allHex = false
+                }
+                ch in 'a'..'z' -> {
+                    hasLower = true
+                    if (ch > 'f') allHex = false
+                }
+                ch in '0'..'9' -> hasDigit = true
+                else -> {
+                    hasSymbol = true
+                    allHex = false
+                }
+            }
+        }
+        val classes = (if (hasUpper) 1 else 0) +
+            (if (hasLower) 1 else 0) +
+            (if (hasDigit) 1 else 0) +
+            (if (hasSymbol) 1 else 0)
+        if (classes < 3 && !(allHex && value.length >= 32)) return false
+
+        var entropy = 0.0
+        val len = value.length.toDouble()
+        for (count in freq.values) {
+            val p = count / len
+            entropy -= p * (ln(p) / ln(2.0))
+        }
+        return entropy >= 3.4
     }
 
     private fun markerForKeyName(rawKey: String): String? {
@@ -276,14 +441,35 @@ class RedactingLogger(
     private val sink: RedactingLogSink = RedactingLogSink { _, _, _ -> },
 ) {
     fun info(tag: String, message: String) {
-        sink.write("INFO", tag, SecretRedactor.redactAndTruncate(message, maxLength = 512))
+        sink.write(
+            "INFO",
+            SecretRedactor.redactAndTruncate(tag, maxLength = 64),
+            SecretRedactor.redactAndTruncate(message, maxLength = 512),
+        )
     }
 
     fun warn(tag: String, message: String) {
-        sink.write("WARN", tag, SecretRedactor.redactAndTruncate(message, maxLength = 512))
+        sink.write(
+            "WARN",
+            SecretRedactor.redactAndTruncate(tag, maxLength = 64),
+            SecretRedactor.redactAndTruncate(message, maxLength = 512),
+        )
     }
 
     fun error(tag: String, message: String) {
-        sink.write("ERROR", tag, SecretRedactor.redactAndTruncate(message, maxLength = 512))
+        sink.write(
+            "ERROR",
+            SecretRedactor.redactAndTruncate(tag, maxLength = 64),
+            SecretRedactor.redactAndTruncate(message, maxLength = 512),
+        )
+    }
+
+    fun error(tag: String, message: String, throwable: Throwable) {
+        val combined = "$message | ${SecretRedactor.redactThrowable(throwable)}"
+        sink.write(
+            "ERROR",
+            SecretRedactor.redactAndTruncate(tag, maxLength = 64),
+            SecretRedactor.redactAndTruncate(combined, maxLength = 512),
+        )
     }
 }
