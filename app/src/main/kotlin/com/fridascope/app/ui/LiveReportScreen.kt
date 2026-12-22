@@ -53,6 +53,7 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +107,8 @@ fun LiveReportScreen(
     vm: FridaScopeViewModel,
     onOpenCodeShare: () -> Unit = {},
     onOpenEventDetail: (String?, TraceEvent) -> Unit = { _, _ -> },
+    debugReportTabIndex: Int = 0,
+    debugReportTabSignal: Int = 0,
 ) {
     val engineState by vm.engineState.collectAsStateWithLifecycle()
     val liveDisplay by vm.displayedLiveSnapshot.collectAsStateWithLifecycle()
@@ -122,6 +125,11 @@ fun LiveReportScreen(
 
     var showSessionsSheet by remember { mutableStateOf(false) }
     var selectedReportTab by remember { mutableIntStateOf(0) }
+    LaunchedEffect(debugReportTabSignal) {
+        if (debugReportTabSignal > 0) {
+            selectedReportTab = debugReportTabIndex.coerceIn(0, 1)
+        }
+    }
     var detectionSearchQuery by remember { mutableStateOf("") }
     var selectedDetectionKind by remember { mutableStateOf<String?>(null) }
     var pendingExportSessionId by remember { mutableStateOf<String?>(null) }

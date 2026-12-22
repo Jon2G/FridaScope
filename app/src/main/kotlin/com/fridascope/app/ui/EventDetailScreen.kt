@@ -36,6 +36,7 @@ import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +78,8 @@ import java.util.Locale
 fun EventDetailScreen(
     vm: FridaScopeViewModel,
     onBack: () -> Unit,
+    debugDetailTabIndex: Int = 0,
+    debugDetailTabSignal: Int = 0,
 ) {
     val selected by vm.selectedEventDetail.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -114,6 +117,11 @@ fun EventDetailScreen(
     val sessionId = detail.sessionId
     val tabs = remember(event.category) { tabsForCategory(event.category) }
     var selectedTabIndex by remember(event) { mutableIntStateOf(0) }
+    LaunchedEffect(debugDetailTabSignal, event) {
+        if (debugDetailTabSignal > 0) {
+            selectedTabIndex = debugDetailTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+        }
+    }
     val safeTabIndex = selectedTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
     val activeTab = tabs[safeTabIndex]
 

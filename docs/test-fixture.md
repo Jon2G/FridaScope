@@ -61,3 +61,53 @@ Invoking **Run High-Detail Network Suite (14 Samples)** (or `--ez run_network_su
 | 14 | `raw-socket-post` | `POST /api/net/raw-post` (`java.net.Socket`) | `200 OK` | Raw socket `libc.connect` observability outside `HttpURLConnection` |
 
 > **Note:** Android's proxy stack bypasses `127.0.0.1` loopback connections, so `127.0.0.1:<port>` scenarios directly test Frida's in-process HTTP hooks, error streams, body capture, and call stacks with zero external network traffic.
+
+---
+
+## Screenshots
+
+### Test Fixture App (`com.fridascope.fixture` v0.4.0)
+
+| Ready | Network Suite (14/14) | Full 6-Category + Probe |
+| :---: | :---: | :---: |
+| <img src="screenshots/fixture-ready.png" alt="FridaScope Fixture Ready" width="240" /> | <img src="screenshots/fixture-network-suite.png" alt="FridaScope Fixture Network Suite" width="240" /> | <img src="screenshots/fixture-full-categories.png" alt="FridaScope Fixture Full Categories" width="240" /> |
+
+### FridaScope App Tabs
+
+| Apps | Trace (Events) | Trace (Detections) |
+| :---: | :---: | :---: |
+| <img src="screenshots/tab-apps.png" alt="Apps Tab" width="240" /> | <img src="screenshots/tab-trace.png" alt="Trace Events Tab" width="240" /> | <img src="screenshots/tab-trace-detections.png" alt="Trace Detections Tab" width="240" /> |
+
+| SSL & Inspection Proxy | CodeShare | Settings |
+| :---: | :---: | :---: |
+| <img src="screenshots/tab-ssl.png" alt="SSL Tab" width="240" /> | <img src="screenshots/tab-codeshare.png" alt="CodeShare Tab" width="240" /> | <img src="screenshots/tab-settings.png" alt="Settings Tab" width="240" /> |
+
+### Caught Events by Category
+
+| Network (102) | File (58) | Crypto (7) |
+| :---: | :---: | :---: |
+| <img src="screenshots/events-network.png" alt="Network Events" width="240" /> | <img src="screenshots/events-file.png" alt="File Events" width="240" /> | <img src="screenshots/events-crypto.png" alt="Crypto Events" width="240" /> |
+
+| IPC (132) | Location (1) | Lifecycle (18) |
+| :---: | :---: | :---: |
+| <img src="screenshots/events-ipc.png" alt="IPC Events" width="240" /> | <img src="screenshots/events-location.png" alt="Location Events" width="240" /> | <img src="screenshots/events-lifecycle.png" alt="Lifecycle Events" width="240" /> |
+
+### Event Detail Pages
+
+| Network Overview (`201 Created`) | Network Request | Network Response |
+| :---: | :---: | :---: |
+| <img src="screenshots/detail-network-overview.png" alt="Network Overview Detail" width="240" /> | <img src="screenshots/detail-network-request.png" alt="Network Request Detail" width="240" /> | <img src="screenshots/detail-network-response.png" alt="Network Response Detail" width="240" /> |
+
+| Network Error (`UnknownHostException`) | File (`libc.open`) | Crypto (`SecretKeySpec`) |
+| :---: | :---: | :---: |
+| <img src="screenshots/detail-network-error.png" alt="Network Error Detail" width="240" /> | <img src="screenshots/detail-file.png" alt="File Detail" width="240" /> | <img src="screenshots/detail-crypto.png" alt="Crypto Detail" width="240" /> |
+
+| IPC (`sendBroadcast`) | Location (`SecurityException`) | Lifecycle (`Activity.onCreate`) |
+| :---: | :---: | :---: |
+| <img src="screenshots/detail-ipc.png" alt="IPC Detail" width="240" /> | <img src="screenshots/detail-location.png" alt="Location Detail" width="240" /> | <img src="screenshots/detail-lifecycle.png" alt="Lifecycle Detail" width="240" /> |
+
+Latest full run verified via `fridascope-mcp` (`session_id: 079469f9-3cb8-473e-ab4d-40c8a6828f9f`, **0 crashes**, **0 dropped events**, **180 aggregated events**, **3 detections**, **19/19** scenario checks passing):
+
+- **Categories captured:** `network: 102`, `ipc: 132`, `file: 58`, `lifecycle: 18`, `crypto: 7`, `location: 1`
+- **Host summary:** `127.0.0.1`, `::ffff:127.0.0.1`, `nonexistent.invalid`
+- **Post-test state:** `frida-server` stopped, `STOCK / CLEAN` device SSL state, `Store: stock ro`

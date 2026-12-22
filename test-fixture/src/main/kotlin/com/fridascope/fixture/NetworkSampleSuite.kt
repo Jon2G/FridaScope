@@ -510,9 +510,11 @@ object NetworkSampleSuite {
         }
         sb.append("Content-Length: ").append(body.size).append("\r\n")
         sb.append("Connection: close\r\n\r\n")
-        output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-        output.write(body)
-        output.flush()
+        runCatching {
+            output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+            output.write(body)
+            output.flush()
+        }
     }
 
     private fun gzipBytes(raw: ByteArray): ByteArray {

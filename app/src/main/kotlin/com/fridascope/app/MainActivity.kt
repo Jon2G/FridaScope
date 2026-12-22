@@ -124,6 +124,13 @@ private data class DebugAutomationRequest(
     val avoidRootDetectionOverride: Boolean?,
     val captureNetworkBodiesOverride: Boolean?,
     val codeShareSlugsOverride: List<String>?,
+    val openSessionId: String? = null,
+    val reportCategory: String? = null,
+    val reportTabIndex: Int? = null,
+    val detailCategory: String? = null,
+    val detailApi: String? = null,
+    val detailUrl: String? = null,
+    val detailTabIndex: Int? = null,
 )
 
 class MainActivity : ComponentActivity() {
@@ -245,10 +252,25 @@ class MainActivity : ComponentActivity() {
             ?.filter { it.isNotEmpty() }
             ?.takeIf { it.isNotEmpty() }
 
+        val openSessionId = intent.getStringExtra("open_session_id")?.trim()?.takeIf { it.isNotEmpty() }
+        val reportCategory = intent.getStringExtra("report_category")?.trim()?.takeIf { it.isNotEmpty() }
+        val reportTabIndex = if (intent.hasExtra("report_tab")) intent.getIntExtra("report_tab", 0) else null
+        val detailCategory = intent.getStringExtra("detail_category")?.trim()?.takeIf { it.isNotEmpty() }
+        val detailApi = intent.getStringExtra("detail_api")?.trim()?.takeIf { it.isNotEmpty() }
+        val detailUrl = intent.getStringExtra("detail_url")?.trim()?.takeIf { it.isNotEmpty() }
+        val detailTabIndex = if (intent.hasExtra("detail_tab")) intent.getIntExtra("detail_tab", 0) else null
+
         if (!autoPkg.isNullOrBlank() ||
             !autoMode.isNullOrBlank() ||
             !autoProfiles.isNullOrBlank() ||
             codeShareSlugsOverride != null ||
+            openSessionId != null ||
+            reportCategory != null ||
+            reportTabIndex != null ||
+            detailCategory != null ||
+            detailApi != null ||
+            detailUrl != null ||
+            detailTabIndex != null ||
             autoStart
         ) {
             debugRequestCounter += 1
@@ -261,6 +283,13 @@ class MainActivity : ComponentActivity() {
                 avoidRootDetectionOverride = avoidOverride,
                 captureNetworkBodiesOverride = captureBodiesOverride,
                 codeShareSlugsOverride = codeShareSlugsOverride,
+                openSessionId = openSessionId,
+                reportCategory = reportCategory,
+                reportTabIndex = reportTabIndex,
+                detailCategory = detailCategory,
+                detailApi = detailApi,
+                detailUrl = detailUrl,
+                detailTabIndex = detailTabIndex,
             )
         }
     }
@@ -295,6 +324,10 @@ private fun FridaScopeApp(
     val proxyState by vm.proxyState.collectAsStateWithLifecycle()
     val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
     val enabledCodeShareCount = remember(codeShareLibrary) { codeShareLibrary.count { it.enabled } }
+    var debugReportTabIndex by remember { mutableIntStateOf(0) }
+    var debugReportTabSignal by remember { mutableIntStateOf(0) }
+    var debugDetailTabIndex by remember { mutableIntStateOf(0) }
+    var debugDetailTabSignal by remember { mutableIntStateOf(0) }
 
     val navigateToShellTab: (String) -> Unit = { targetRoute ->
         if (navController.currentDestination?.route != targetRoute) {
@@ -352,6 +385,56 @@ private fun FridaScopeApp(
                 vm.selectProfiles(parsed)
             }
         }
+        if (request.openSessionId != null) {
+            vm.refreshSavedSessions()
+            val targetId = when (request.openSessionId) {
+                "latest" -> vm.savedSessions.value.firstOrNull()?.sessionId
+                "latest_fixture" -> vm.savedSessions.value
+                    .firstOrNull { it.packageName == "com.fridascope.fixture" }
+                    ?.sessionId
+                else -> request.openSessionId
+            }
+            if (!targetId.isNullOrBlank()) {
+                vm.openSavedSession(targetId)
+                navigateToShellTab(Routes.LIVE_REPORT)
+            }
+        }
+        if (request.reportCategory != null) {
+            vm.clearCategoryFilters()
+            if (!request.reportCategory.equals("all", ignoreCase = true)) {
+                vm.toggleCategoryFilter(request.reportCategory)
+            }
+            navigateToShellTab(Routes.LIVE_REPORT)
+        }
+        if (request.reportTabIndex != null) {
+            debugReportTabIndex = request.reportTabIndex
+            debugReportTabSignal += 1
+            navigateToShellTab(Routes.LIVE_REPORT)
+        }
+        if (request.detailCategory != null || request.detailApi != null || request.detailUrl != null || request.detailTabIndex != null) {
+            val viewing = vm.viewingSavedSession.value
+            val events = viewing?.events ?: vm.displayedLiveSnapshot.value.events
+            val sid = viewing?.sessionId ?: vm.engineState.value.sessionId
+            val match = events.firstOrNull { ev ->
+                val catOk = request.detailCategory == null || ev.category.equals(request.detailCategory, ignoreCase = true)
+                val apiOk = request.detailApi == null || ev.api.contains(request.detailApi, ignoreCase = true)
+                val urlOk = request.detailUrl == null || (ev.args["url"]?.contains(request.detailUrl, ignoreCase = true) == true)
+                catOk && apiOk && urlOk
+            }
+            if (match != null) {
+                vm.openEventDetail(sid, match)
+                debugDetailTabIndex = request.detailTabIndex ?: 0
+                debugDetailTabSignal += 1
+                if (navController.currentDestination?.route != Routes.EVENT_DETAIL) {
+                    navController.navigate(Routes.EVENT_DETAIL) {
+                        launchSingleTop = true
+                    }
+                }
+            } else if (request.detailTabIndex != null && navController.currentDestination?.route == Routes.EVENT_DETAIL) {
+                debugDetailTabIndex = request.detailTabIndex
+                debugDetailTabSignal += 1
+            }
+        }
         if (request.autoStart) {
             navigateToShellTab(Routes.LIVE_REPORT)
             vm.startTrace(
@@ -404,6 +487,8 @@ private fun FridaScopeApp(
                             launchSingleTop = true
                         }
                     },
+                    debugReportTabIndex = debugReportTabIndex,
+                    debugReportTabSignal = debugReportTabSignal,
                 )
             }
             composable(Routes.SSL_CERTS) {
@@ -416,6 +501,8 @@ private fun FridaScopeApp(
                         vm.closeEventDetail()
                         navController.popBackStack()
                     },
+                    debugDetailTabIndex = debugDetailTabIndex,
+                    debugDetailTabSignal = debugDetailTabSignal,
                 )
             }
             composable(Routes.SETTINGS) {

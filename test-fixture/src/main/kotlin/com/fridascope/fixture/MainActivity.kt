@@ -3,12 +3,20 @@ package com.fridascope.fixture
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -38,83 +46,195 @@ class MainActivity : Activity() {
     @Volatile
     private var serverPort: Int = 0
     private lateinit var statusView: TextView
+    private lateinit var scrollView: ScrollView
     private val uiPingCounter = AtomicInteger(0)
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        value.toFloat(),
+        resources.displayMetrics,
+    ).toInt()
+
+    private fun updateStatus(text: CharSequence) {
+        statusView.text = text
+        scrollView.post { scrollView.scrollTo(0, 0) }
+    }
+
+    private fun styledButton(label: String, primary: Boolean = false, onClick: Button.() -> Unit): Button {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            if (primary) {
+                setColor(Color.parseColor("#00C853"))
+            } else {
+                setColor(Color.parseColor("#18222B"))
+                setStroke(dp(1), Color.parseColor("#2A3947"))
+            }
+        }
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(if (primary) Color.parseColor("#07140C") else Color.parseColor("#E6EDF3"))
+            background = bg
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(8)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun sectionLabel(title: String): TextView = TextView(this).apply {
+        text = title.uppercase()
+        textSize = 11f
+        letterSpacing = 0.08f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setTextColor(Color.parseColor("#7D91A4"))
+        setPadding(dp(2), dp(12), dp(2), dp(6))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        actionBar?.hide()
+        window.statusBarColor = Color.parseColor("#0B1014")
+        window.navigationBarColor = Color.parseColor("#0B1014")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            window.decorView.systemUiVisibility = 0
+        }
+
+        val headerTitle = TextView(this).apply {
+            text = "FridaScope Fixture"
+            textSize = 24f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E676"))
+        }
+
+        val headerSubtitle = TextView(this).apply {
+            text = "v0.4.0 · Offline diagnostic app · com.fridascope.fixture"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8FA3B5"))
+            setPadding(0, dp(2), 0, dp(14))
+        }
 
         statusView = TextView(this).apply {
             text = "FridaScope Fixture Ready"
-            textSize = 15f
-            setPadding(0, 0, 0, 24)
-        }
-
-        val fullFixtureButton = Button(this).apply {
-            text = "Run Full 6-Category + Probe Fixture"
-            setOnClickListener { runFullFixture() }
-        }
-
-        val networkSuiteButton = Button(this).apply {
-            text = "Run High-Detail Network Suite (14 Samples)"
-            setOnClickListener { runNetworkSampleSuite() }
-        }
-
-        val rootGuardedButton = Button(this).apply {
-            text = "Run Root-Guarded App Check"
-            setOnClickListener { runRootGuardedFlow() }
-        }
-
-        val canarySuiteButton = Button(this).apply {
-            text = "Run Phase 3 Canary Suite"
-            setOnClickListener { runPhase3CanarySuite() }
-        }
-
-        val burstButton = Button(this).apply {
-            text = "Run 2,000-Call Burst Test"
-            setOnClickListener { runBurstTest(DEFAULT_BURST_COUNT) }
-        }
-
-        val smokeButton = Button(this).apply {
-            text = "Trigger 5x HTTP + Lifecycle Smoke"
-            setOnClickListener { runSmokeBatch(5) }
-        }
-
-        val secondActivityButton = Button(this).apply {
-            text = "Open SecondActivity"
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, SecondActivity::class.java))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setTextColor(Color.parseColor("#DCE6EF"))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#131B22"))
+                setStroke(dp(1), Color.parseColor("#243341"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(8)
             }
         }
 
-        val uiPingButton = Button(this).apply {
-            text = "Verify UI Responsive (Ping #0)"
-            setOnClickListener {
-                val count = uiPingCounter.incrementAndGet()
-                text = "Verify UI Responsive (Ping #$count)"
-            }
+        val networkSuiteButton = styledButton("Run High-Detail Network Suite (14 Samples)", primary = true) {
+            runNetworkSampleSuite()
+        }
+        val fullFixtureButton = styledButton("Run Full 6-Category + Probe Fixture") {
+            runFullFixture()
+        }
+        val rootGuardedButton = styledButton("Run Root-Guarded App Check") {
+            runRootGuardedFlow()
+        }
+        val canarySuiteButton = styledButton("Run Phase 3 Canary Suite") {
+            runPhase3CanarySuite()
+        }
+        val burstButton = styledButton("Run 2,000-Call Burst Test") {
+            runBurstTest(DEFAULT_BURST_COUNT)
+        }
+        val smokeButton = styledButton("Trigger 5x HTTP + Lifecycle Smoke") {
+            runSmokeBatch(5)
+        }
+        val secondActivityButton = styledButton("Open SecondActivity") {
+            startActivity(Intent(this@MainActivity, SecondActivity::class.java))
+        }
+        val uiPingButton = styledButton("Verify UI Responsive (Ping #0)") {
+            val count = uiPingCounter.incrementAndGet()
+            text = "Verify UI Responsive (Ping #$count)"
         }
 
+        val baseH = dp(16)
+        val baseV = dp(12)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 72, 48, 48)
+            setBackgroundColor(Color.parseColor("#0B1014"))
+            setPadding(baseH, baseV, baseH, baseV + dp(16))
+            addView(headerTitle)
+            addView(headerSubtitle)
             addView(statusView)
-            addView(fullFixtureButton)
+            addView(sectionLabel("Diagnostic Suites"))
             addView(networkSuiteButton)
+            addView(fullFixtureButton)
             addView(rootGuardedButton)
             addView(canarySuiteButton)
+            addView(sectionLabel("Stress & Navigation"))
             addView(burstButton)
             addView(smokeButton)
             addView(secondActivityButton)
             addView(uiPingButton)
         }
 
-        val scrollView = ScrollView(this).apply {
+        scrollView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0B1014"))
+            isFillViewport = true
+            clipToPadding = false
             addView(container)
         }
+        applyEdgeToEdgeInsets(scrollView, container, baseH, baseV)
         setContentView(scrollView)
 
         startLoopbackEchoServer()
         handleIntent(intent)
+    }
+
+    private fun applyEdgeToEdgeInsets(root: View, content: View, baseH: Int, baseV: Int) {
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val top: Int
+            val bottom: Int
+            val left: Int
+            val right: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                top = bars.top
+                bottom = bars.bottom
+                left = bars.left
+                right = bars.right
+            } else {
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+                @Suppress("DEPRECATION")
+                left = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                right = insets.systemWindowInsetRight
+            }
+            content.setPadding(
+                left + baseH,
+                top + baseV,
+                right + baseH,
+                bottom + baseV + dp(16),
+            )
+            insets
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -156,7 +276,8 @@ class MainActivity : Activity() {
                 while (!socket.isClosed) {
                     val client = socket.accept()
                     executor.execute {
-                        client.use { c ->
+                        runCatching {
+                            client.use { c ->
                             val input = c.getInputStream()
                             val reader = BufferedReader(InputStreamReader(input))
                             val requestLine = reader.readLine() ?: ""
@@ -212,6 +333,7 @@ class MainActivity : Activity() {
                             out.write(resp.toByteArray(Charsets.UTF_8))
                             out.write(bodyBytes)
                             out.flush()
+                            }
                         }
                     }
                 }
@@ -244,7 +366,7 @@ class MainActivity : Activity() {
             }
             val result = NetworkSampleSuite.runAll(port)
             runOnUiThreadSafe {
-                statusView.text = result.formatSummary(port)
+                updateStatus(result.formatSummary(port))
             }
         }
     }
@@ -327,7 +449,7 @@ class MainActivity : Activity() {
 
             // 7. Lifecycle (+ IPC startActivity): launch SecondActivity with auto-finish return.
             runOnUiThreadSafe {
-                statusView.text = summary
+                updateStatus(summary)
                 launchSecondActivityAutoReturn()
             }
         }

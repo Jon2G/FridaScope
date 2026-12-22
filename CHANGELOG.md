@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- **SSL & Inspection Proxy tab (`:app`, `:engine`):** Local RSA-2048 X.509 v3 CA generator/store (`LocalCaGenerator`, `LocalCaStore`), User (`KeyChain`) and rooted System / APEX Conscrypt CA install with KernelSU `service.sh` persistence, SHA-256-verified `/data/local/tmp/cert-der.crt` staging, loopback `LocalHttpProxy` (`127.0.0.1`), and `NetworkTraceCorrelator` linking proxied HTTP status codes with Frida call stacks.
+- **Safe device SSL & proxy restoration:** Atomic `SslRestoreStateStore`, live `STOCK / CLEAN` vs `MODIFIED` state badge, one-tap **Restore Device SSL & Proxy** (`umount -l` across PID 1, `zygote`/`zygote64`/`webview_zygote`, and children + KernelSU module cleanup + original `global http_proxy` restore).
+- **Frida CodeShare integration (`:app`, `:engine`, `:pc-cli`, `mcp-server`):** Dedicated **CodeShare** tab with curated recommended scripts, live search, local library management, enable/disable toggles, Frida 16→17 compatibility shims, and failing-script attribution.
+- **Full ADB & MCP parity (26 tools):** Added `frida_server_*`, `codeshare_*`, `delete_session`, `pull_standalone_session`, `ssl_status`, `ssl_install_system`, `ssl_stage_der`, `proxy_start`, `proxy_stop`, `clear_global_proxy`, and `restore_device_ssl` across `pc-cli` and `fridascope-mcp`, plus automatic `pushSessionToApp()` sync and `ACTION_REFRESH_STATE` live UI updates on Android.
+- **High-detail `test-fixture` v0.4.0 & screenshot docs:** Added the 14-scenario offline `NetworkSampleSuite`, edge-to-edge dark UI polish, `docs/test-fixture.md`, and 24 verified screenshots covering the fixture app, every app tab, every event category, and every Event Detail page.
+
+### Fixed
+- **Early HTTP/TLS error capture:** Wrapped `HttpURLConnection.connect()`, `getOutputStream()`, `getResponseCode()`, and `getInputStream()` to emit `error` + call stack on thrown exceptions (`UnknownHostException`, `ConnectException`, `SocketTimeoutException`, TLS failures), and emitted failed `CONNECT` / TLS handshake events from `LocalHttpProxy`.
+- **Native startup ANR fix:** Exempted Frida-internal memory ranges and callers in native hooks to prevent target app startup ANRs.
+- **UI refresh-on-resume & root script fixes:** Re-triggered state refresh on `MainActivity.onStart()` so background MCP updates immediately reflect when returning to FridaScope; fixed `nsenter` variable scoping, KernelSU `service.sh` persistence, and Windows CRLF line endings in `AdbClient.runRootScript()`.
+- **UI improvements:** Bottom-bar 5-tab shell layout (`Apps`, `Trace`, `SSL`, `CodeShare`, `Settings`) and dedicated **Detections** tab inside Trace.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
