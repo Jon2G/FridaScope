@@ -3374,3 +3374,649 @@ test("regression: index.ts & profiles/network.ts wiring invariants and network l
   assert.ok(dets.some((d) => d.detection_kind === "frida-probe" && d.detail === "127.0.0.1:27042"));
   assert.ok(dets.some((d) => d.detection_kind === "frida-probe" && d.detail === "/data/local/tmp/frida-server"));
 });
+
+test("profiles/network.ts parseHttpStatusLine extracts HTTP response codes and reason phrases", async () => {
+  const { exports: net } = await loadTsModuleInVm("src/profiles/network.ts", {}, {
+    mockJava: { use: () => { throw new Error("Java unused"); } },
+  });
+
+  assert.deepEqual({ ...net.parseHttpStatusLine("HTTP/1.1 200 OK") }, { status: "200", message: "OK" });
+  assert.deepEqual({ ...net.parseHttpStatusLine("HTTP/2 404 Not Found") }, { status: "404", message: "Not Found" });
+  assert.deepEqual({ ...net.parseHttpStatusLine("HTTP/1.1 500") }, { status: "500", message: "" });
+  assert.deepEqual({ ...net.parseHttpStatusLine("not a status line") }, { status: "", message: "" });
+  assert.deepEqual({ ...net.parseHttpStatusLine("") }, { status: "", message: "" });
+});
+
+test("profiles/network.ts formatJavaStackTrace strips internal/Frida frames and enforces 16-frame and 2400-char caps", async () => {
+  const { exports: net } = await loadTsModuleInVm("src/profiles/network.ts", {}, {
+    mockJava: { use: () => { throw new Error("Java unused"); } },
+  });
+
+  const rawTrace = [
+    "java.lang.Throwable",
+    "\tat dalvik.system.VMStack.getThreadStackTrace(Native Method)",
+    "\tat java.lang.Thread.getStackTrace(Thread.java:1841)",
+    "\tat android.util.Log.getStackTraceString(Log.java:411)",
+    "\tat com.fridascope.internal.HookBridge.dispatch(HookBridge.java:12)",
+    "\tat re.frida.agent.Trampoline.invoke(Trampoline.java:9)",
+    "\tat java.lang.reflect.Method.invoke(Native Method)",
+    "\tat java.lang.reflect.Proxy.invoke(Proxy.java:913)",
+    "\tat com.example.app.ApiClient.fetchUser(ApiClient.java:42)",
+    "\tat com.example.app.MainActivity.onCreate(MainActivity.java:105)",
+  ].join("\n");
+
+  const formatted = net.formatJavaStackTrace(rawTrace);
+  assert.deepEqual(formatted.split("\n"), [
+    "com.example.app.ApiClient.fetchUser(ApiClient.java:42)",
+    "com.example.app.MainActivity.onCreate(MainActivity.java:105)",
+  ]);
+
+  // Enforces default 16-frame cap
+  const manyFrames = ["java.lang.Throwable"];
+  for (let i = 1; i <= 25; i++) {
+    manyFrames.push(`\tat com.example.app.Layer${i}.call(Layer${i}.java:${i})`);
+  }
+  const cappedFrames = net.formatJavaStackTrace(manyFrames.join("\n")).split("\n");
+  assert.equal(cappedFrames.length, 16);
+  assert.equal(cappedFrames[0], "com.example.app.Layer1.call(Layer1.java:1)");
+  assert.equal(cappedFrames[15], "com.example.app.Layer16.call(Layer16.java:16)");
+
+  // Enforces default 2400-char cap
+  const longFrames = ["java.lang.Throwable"];
+  for (let i = 1; i <= 16; i++) {
+    longFrames.push(`\tat com.example.${"very_long_package_segment_".repeat(12)}Class${i}.run(Class${i}.java:${i})`);
+  }
+  const cappedChars = net.formatJavaStackTrace(longFrames.join("\n"));
+  assert.ok(cappedChars.length <= 2400, `expected <= 2400 chars, got ${cappedChars.length}`);
+  assert.ok(cappedChars.endsWith("..."));
+});
+
+test("profiles/network.ts URL.openConnection and HttpURLConnection emit call_stack, thread_name, and consistent req_ts_ms with cached Java wrappers", async () => {
+  const sent = [];
+  const useCounts = new Map();
+  let nowMs = 1_700_000_100_000;
+  let activeThreadName = "AppNetThread";
+  let activeStack = [
+    "java.lang.Throwable",
+    "\tat dalvik.system.VMStack.getThreadStackTrace(Native Method)",
+    "\tat com.fridascope.internal.TeeInputStream.read(TeeInputStream.java:5)",
+    "\tat com.example.net.LegacyClient.getProfile(LegacyClient.java:64)",
+    "\tat com.example.ui.HomeActivity.refresh(HomeActivity.java:210)",
+  ].join("\n");
+
+  const identityIds = new WeakMap();
+  let nextIdentityId = 100;
+  const getIdentityId = (obj) => {
+    if (!identityIds.has(obj)) identityIds.set(obj, nextIdentityId++);
+    return identityIds.get(obj);
+  };
+
+  const mockURL = {
+    openConnection: makeJavaMethodMock({
+      "": function () {
+        return { kind: "conn" };
+      },
+      "java.net.Proxy": function () {
+        return { kind: "proxy-conn" };
+      },
+    }),
+  };
+
+  const mockHuc = {
+    setRequestProperty: makeJavaMethodMock({
+      "java.lang.String,java.lang.String": function () {},
+    }),
+    addRequestProperty: makeJavaMethodMock({
+      "java.lang.String,java.lang.String": function () {},
+    }),
+    getResponseCode: makeJavaMethodMock({
+      "": function () {
+        return 200;
+      },
+    }),
+    getOutputStream: makeJavaMethodMock({
+      "": function () {
+        return null;
+      },
+    }),
+    getInputStream: makeJavaMethodMock({
+      "": function () {
+        return this._rawIn;
+      },
+    }),
+    getErrorStream: makeJavaMethodMock({
+      "": function () {
+        return null;
+      },
+    }),
+  };
+
+  const makeMockRegisteredClass = (spec) => ({
+    $new: () => {
+      const instance = {};
+      for (const [mName, mDef] of Object.entries(spec.methods)) {
+        if (Array.isArray(mDef)) {
+          const ovMap = {};
+          for (const entry of mDef) {
+            ovMap[entry.argumentTypes.join(",")] = entry.implementation;
+          }
+          instance[mName] = {
+            overload: (...sig) => ({
+              call: (self, ...args) => ovMap[sig.join(",")].apply(self, args),
+            }),
+          };
+        } else {
+          instance[mName] = function (...args) {
+            return mDef.implementation.apply(this, args);
+          };
+        }
+      }
+      return instance;
+    },
+  });
+
+  const mockJava = {
+    use: (cls) => {
+      useCounts.set(cls, (useCounts.get(cls) ?? 0) + 1);
+      if (cls === "android.util.Log") {
+        return { getStackTraceString: () => activeStack };
+      }
+      if (cls === "java.lang.Throwable") {
+        return { $new: () => ({}) };
+      }
+      if (cls === "java.lang.Thread") {
+        return {
+          currentThread: () => ({
+            getName: () => activeThreadName,
+            getStackTrace: () => [],
+          }),
+        };
+      }
+      if (cls === "java.lang.System") {
+        return { identityHashCode: (o) => getIdentityId(o) };
+      }
+      if (cls === "java.net.URL") return mockURL;
+      if (cls === "com.android.okhttp.internal.huc.HttpURLConnectionImpl") return mockHuc;
+      if (cls === "java.io.OutputStream" || cls === "java.io.InputStream") return {};
+      throw new Error(`ClassNotFoundException: ${cls}`);
+    },
+    registerClass: (spec) => makeMockRegisteredClass(spec),
+  };
+
+  const { exports: mod } = await loadTsSnippetInVm(
+    `export { disposeAll, flushEvents } from "./src/common/runtime";
+     export { installNetworkJavaHooks } from "./src/profiles/network";`,
+    {
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+      Date: { now: () => nowMs },
+    },
+    { mockJava }
+  );
+
+  mod.installNetworkJavaHooks(true);
+
+  // 1. URL.openConnection() and URL.openConnection(Proxy)
+  const fakeUrl = {
+    toString: () => "https://api.example.com/v1/profile",
+    getHost: () => "api.example.com",
+  };
+  mockURL.openConnection.overload().invoke(fakeUrl);
+  nowMs += 10;
+  mockURL.openConnection.overload("java.net.Proxy").invoke(fakeUrl, "HTTP @ 127.0.0.1:8888");
+
+  // 2. HttpURLConnection full lifecycle: setRequestProperty (first touch T0) -> getResponseCode -> getInputStream -> EOF -> exchange
+  nowMs = 1_700_000_200_000;
+  const firstTouchTs = nowMs;
+  const responseBytes = Buffer.from('{"user":"alice"}', "utf8");
+  let readDone = false;
+  const rawIn = {
+    read: {
+      overload: (...sig) => ({
+        call: (_self, buf) => {
+          if (sig.join(",") === "[B") {
+            if (readDone) return -1;
+            readDone = true;
+            for (let i = 0; i < responseBytes.length; i++) buf[i] = responseBytes[i];
+            return responseBytes.length;
+          }
+          return -1;
+        },
+      }),
+    },
+    close: () => {},
+    available: () => 0,
+    skip: () => 0,
+  };
+  const conn = {
+    _rawIn: rawIn,
+    getURL: () => fakeUrl,
+    getRequestMethod: () => "GET",
+    getResponseMessage: () => "OK",
+    getContentType: () => "application/json",
+    getContentEncoding: () => null,
+    getHeaderFieldKey: (i) => (i === 0 ? null : i === 1 ? "Content-Type" : null),
+    getHeaderField: (i) => (i === 0 ? "HTTP/1.1 200 OK" : i === 1 ? "application/json" : null),
+  };
+
+  mockHuc.setRequestProperty
+    .overload("java.lang.String", "java.lang.String")
+    .invoke(conn, "Authorization", "Bearer tok");
+
+  // Advance clock & change active stack before getResponseCode to prove first-touch values stick!
+  nowMs += 75;
+  activeThreadName = "LaterThread";
+  activeStack = "java.lang.Throwable\n\tat com.example.LaterCaller.finish(LaterCaller.java:9)";
+  assert.equal(mockHuc.getResponseCode.overload().invoke(conn), 200);
+
+  nowMs += 30;
+  const wrappedIn = mockHuc.getInputStream.overload().invoke(conn);
+  const scratchBuf = new Uint8Array(64);
+  assert.equal(wrappedIn.read.overload("[B").call(wrappedIn, scratchBuf), responseBytes.length);
+  assert.equal(wrappedIn.read.overload("[B").call(wrappedIn, scratchBuf), -1);
+  wrappedIn.close();
+
+  mod.flushEvents();
+  const events = sent.filter((m) => m.kind === "batch").flatMap((m) => m.events);
+
+  const openEvents = events.filter((e) => e.api === "URL.openConnection");
+  assert.equal(openEvents.length, 2);
+  for (const ev of openEvents) {
+    assert.equal(ev.args.thread_name, "AppNetThread");
+    assert.ok(ev.args.call_stack.includes("com.example.net.LegacyClient.getProfile(LegacyClient.java:64)"));
+    assert.equal(ev.args.call_stack.includes("com.fridascope."), false);
+    assert.ok(/^\d+$/.test(ev.args.req_ts_ms));
+  }
+
+  const respEvent = events.find((e) => e.api === "HttpURLConnection.getResponseCode");
+  const exchEvent = events.find((e) => e.api === "HttpURLConnection.exchange");
+  assert.ok(respEvent, "expected HttpURLConnection.getResponseCode event");
+  assert.ok(exchEvent, "expected HttpURLConnection.exchange event");
+  assert.equal(respEvent.args.req_ts_ms, String(firstTouchTs));
+  assert.equal(exchEvent.args.req_ts_ms, String(firstTouchTs));
+  assert.equal(respEvent.args.call_stack, exchEvent.args.call_stack);
+  assert.ok(respEvent.args.call_stack.includes("LegacyClient.getProfile"));
+  assert.equal(respEvent.args.thread_name, "AppNetThread");
+  assert.equal(exchEvent.args.thread_name, "AppNetThread");
+
+  // Confirm wrappers were cached ONCE during installNetworkJavaHooks (not per request)
+  assert.equal(useCounts.get("android.util.Log"), 1);
+  assert.equal(useCounts.get("java.lang.Throwable"), 1);
+  assert.equal(useCounts.get("java.lang.Thread"), 1);
+  assert.equal(useCounts.get("java.lang.System"), 1);
+
+  // Clean teardown restores implementations
+  mod.disposeAll();
+  assert.equal(mockURL.openConnection.overload().implementation, null);
+  assert.equal(mockURL.openConnection.overload("java.net.Proxy").implementation, null);
+  assert.equal(mockHuc.getResponseCode.overload().implementation, null);
+  assert.equal(mockHuc.getInputStream.overload().implementation, null);
+});
+
+test("profiles/network.ts OkHttp unified hooks propagate async enqueue caller stack without duplicate OkHttp.enqueue event, capture sync stack, and tear down cleanly", async () => {
+  const sent = [];
+  let nowMs = 1_700_000_500_000;
+  let activeThreadName = "main";
+  let activeStack = "";
+
+  const identityIds = new WeakMap();
+  let nextId = 500;
+  const getIdentityId = (obj) => {
+    if (!identityIds.has(obj)) identityIds.set(obj, nextId++);
+    return identityIds.get(obj);
+  };
+
+  const makeMockResponse = (code, message) => ({
+    code: () => code,
+    message: () => message,
+    headers: () => ({ size: () => 0 }),
+    body: () => null,
+  });
+
+  const makeMockCall = (url, host, method, code = 200) => ({
+    _response: makeMockResponse(code, "OK"),
+    request: () => ({
+      url: () => ({ toString: () => url, host: () => host }),
+      method: () => method,
+      headers: () => ({ size: () => 0 }),
+      body: () => null,
+    }),
+  });
+
+  const mockRealCallUnified = {
+    "getResponseWithInterceptorChain$okhttp": makeJavaMethodMock({
+      "": function () {
+        return this._response;
+      },
+    }),
+    enqueue: makeJavaMethodMock({
+      "okhttp3.Callback": function () {},
+    }),
+  };
+
+  const mockJava = {
+    use: (cls) => {
+      if (cls === "android.util.Log") return { getStackTraceString: () => activeStack };
+      if (cls === "java.lang.Throwable") return { $new: () => ({}) };
+      if (cls === "java.lang.Thread") {
+        return { currentThread: () => ({ getName: () => activeThreadName, getStackTrace: () => [] }) };
+      }
+      if (cls === "java.lang.System") return { identityHashCode: (o) => getIdentityId(o) };
+      if (cls === "okhttp3.internal.connection.RealCall") return mockRealCallUnified;
+      throw new Error(`ClassNotFoundException: ${cls}`);
+    },
+  };
+
+  const { exports: mod } = await loadTsSnippetInVm(
+    `export { disposeAll, flushEvents } from "./src/common/runtime";
+     export { installNetworkJavaHooks } from "./src/profiles/network";`,
+    {
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+      Date: { now: () => nowMs },
+    },
+    { mockJava }
+  );
+
+  mod.installNetworkJavaHooks(false);
+
+  // 1. Async OkHttp call: enqueue() on main thread -> getResponseWithInterceptorChain$okhttp on OkHttp Dispatcher
+  const asyncCall = makeMockCall("https://api.example.com/async", "api.example.com", "POST", 201);
+  const enqueueTs = nowMs;
+  activeThreadName = "main";
+  activeStack = [
+    "java.lang.Throwable",
+    "\tat re.frida.Hook.enter(Hook.java:1)",
+    "\tat com.example.ui.ProfileViewModel.submit(ProfileViewModel.java:88)",
+    "\tat com.example.ui.ProfileFragment.onClick(ProfileFragment.java:41)",
+  ].join("\n");
+  mockRealCallUnified.enqueue.overload("okhttp3.Callback").invoke(asyncCall, {});
+
+  nowMs += 45;
+  activeThreadName = "OkHttp Dispatcher";
+  activeStack = "java.lang.Throwable\n\tat okhttp3.RealCall$AsyncCall.run(RealCall.kt:519)";
+  mockRealCallUnified["getResponseWithInterceptorChain$okhttp"].overload().invoke(asyncCall);
+
+  // 2. Sync OkHttp call: no prior enqueue() -> captures current thread stack directly
+  nowMs += 100;
+  const syncTs = nowMs;
+  const syncCall = makeMockCall("https://api.example.com/sync", "api.example.com", "GET", 200);
+  activeThreadName = "SyncWorker-1";
+  activeStack = "java.lang.Throwable\n\tat com.example.sync.SyncManager.pull(SyncManager.java:19)";
+  mockRealCallUnified["getResponseWithInterceptorChain$okhttp"].overload().invoke(syncCall);
+
+  // 3. Stress bounded enqueueStacks (>256 orphaned calls) without throwing or emitting OkHttp.enqueue
+  for (let i = 0; i < 270; i++) {
+    const orphanCall = makeMockCall(`https://api.example.com/orphan/${i}`, "api.example.com", "GET");
+    mockRealCallUnified.enqueue.overload("okhttp3.Callback").invoke(orphanCall, {});
+  }
+
+  mod.flushEvents();
+  const events = sent.filter((m) => m.kind === "batch").flatMap((m) => m.events);
+
+  assert.equal(
+    events.filter((e) => e.api === "OkHttp.enqueue").length,
+    0,
+    "unified OkHttp path must NEVER emit duplicate OkHttp.enqueue events"
+  );
+
+  const okEvents = events.filter((e) => e.api === "OkHttp.request");
+  assert.equal(okEvents.length, 2);
+
+  const asyncEv = okEvents.find((e) => e.args.url === "https://api.example.com/async");
+  assert.ok(asyncEv);
+  assert.equal(asyncEv.args.status, "201");
+  assert.equal(asyncEv.args.thread_name, "main");
+  assert.equal(asyncEv.args.req_ts_ms, String(enqueueTs));
+  assert.ok(asyncEv.args.call_stack.includes("ProfileViewModel.submit(ProfileViewModel.java:88)"));
+  assert.equal(asyncEv.args.call_stack.includes("AsyncCall.run"), false);
+
+  const syncEv = okEvents.find((e) => e.args.url === "https://api.example.com/sync");
+  assert.ok(syncEv);
+  assert.equal(syncEv.args.status, "200");
+  assert.equal(syncEv.args.thread_name, "SyncWorker-1");
+  assert.equal(syncEv.args.req_ts_ms, String(syncTs));
+  assert.ok(syncEv.args.call_stack.includes("SyncManager.pull(SyncManager.java:19)"));
+
+  // Clean teardown restores both chain and enqueue stash hooks
+  mod.disposeAll();
+  assert.equal(mockRealCallUnified["getResponseWithInterceptorChain$okhttp"].overload().implementation, null);
+  assert.equal(mockRealCallUnified.enqueue.overload("okhttp3.Callback").implementation, null);
+
+  // 4. Fallback OkHttp path (when getResponseWithInterceptorChain* is absent) still attaches call_stack/thread_name/req_ts_ms
+  const fallbackSent = [];
+  const mockRealCallFallback = {
+    execute: makeJavaMethodMock({
+      "": function () {
+        return this._response;
+      },
+    }),
+    enqueue: makeJavaMethodMock({
+      "okhttp3.Callback": function () {},
+    }),
+  };
+  const { exports: fallbackMod } = await loadTsSnippetInVm(
+    `export { disposeAll, flushEvents } from "./src/common/runtime";
+     export { installNetworkJavaHooks } from "./src/profiles/network";`,
+    {
+      send: (msg) => fallbackSent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+      Date: { now: () => nowMs },
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          if (cls === "android.util.Log") return { getStackTraceString: () => activeStack };
+          if (cls === "java.lang.Throwable") return { $new: () => ({}) };
+          if (cls === "java.lang.Thread") {
+            return { currentThread: () => ({ getName: () => activeThreadName, getStackTrace: () => [] }) };
+          }
+          if (cls === "java.lang.System") return { identityHashCode: (o) => getIdentityId(o) };
+          if (cls === "okhttp3.RealCall") return mockRealCallFallback;
+          throw new Error(`ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+  fallbackMod.installNetworkJavaHooks(false);
+  const fbExecCall = makeMockCall("https://api.example.com/fb-exec", "api.example.com", "GET", 200);
+  const fbEnqCall = makeMockCall("https://api.example.com/fb-enq", "api.example.com", "POST", 202);
+  mockRealCallFallback.execute.overload().invoke(fbExecCall);
+  mockRealCallFallback.enqueue.overload("okhttp3.Callback").invoke(fbEnqCall, {});
+  fallbackMod.flushEvents();
+
+  const fbEvents = fallbackSent.filter((m) => m.kind === "batch").flatMap((m) => m.events);
+  const fbExecEv = fbEvents.find((e) => e.api === "OkHttp.execute");
+  const fbEnqEv = fbEvents.find((e) => e.api === "OkHttp.enqueue");
+  assert.ok(fbExecEv && fbExecEv.args.call_stack.includes("SyncManager.pull") && fbExecEv.args.thread_name === "SyncWorker-1" && /^\d+$/.test(fbExecEv.args.req_ts_ms));
+  assert.ok(fbEnqEv && fbEnqEv.args.call_stack.includes("SyncManager.pull") && fbEnqEv.args.thread_name === "SyncWorker-1" && /^\d+$/.test(fbEnqEv.args.req_ts_ms));
+  fallbackMod.disposeAll();
+});
+
+test("profiles/network.ts Cronet and HttpEngine concrete builder hooks emit call_stack and never hook abstract UrlRequest$Builder", async () => {
+  const requestedClasses = [];
+  const sent = [];
+
+  const mockCronetBuilder = {
+    build: makeJavaMethodMock({
+      "": function () {
+        return { built: "cronet" };
+      },
+    }),
+  };
+  const mockHttpEngineBuilder = {
+    build: makeJavaMethodMock({
+      "": function () {
+        return { built: "httpengine" };
+      },
+    }),
+  };
+
+  const { exports: mod } = await loadTsSnippetInVm(
+    `export { disposeAll, flushEvents } from "./src/common/runtime";
+     export { installNetworkJavaHooks } from "./src/profiles/network";`,
+    {
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          requestedClasses.push(cls);
+          if (cls === "android.util.Log") {
+            throw new Error("android.util.Log unavailable"); // Also exercises Thread.getStackTrace() fallback!
+          }
+          if (cls === "java.lang.Thread") {
+            return {
+              currentThread: () => ({
+                getName: () => "CronetCallerThread",
+                getStackTrace: () => [
+                  { toString: () => "dalvik.system.VMStack.getThreadStackTrace(Native Method)" },
+                  { toString: () => "java.lang.Thread.getStackTrace(Thread.java:1841)" },
+                  { toString: () => "com.example.cronet.FeedRepo.fetchFeed(FeedRepo.java:53)" },
+                ],
+              }),
+            };
+          }
+          if (cls === "org.chromium.net.impl.UrlRequestBuilderImpl") return mockCronetBuilder;
+          if (cls === "android.net.http.UrlRequestBuilderImpl") return mockHttpEngineBuilder;
+          throw new Error(`ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+
+  mod.installNetworkJavaHooks(false);
+
+  // Must NEVER attempt to hook abstract UrlRequest$Builder classes
+  assert.equal(requestedClasses.includes("org.chromium.net.UrlRequest$Builder"), false);
+  assert.equal(requestedClasses.includes("android.net.http.UrlRequest$Builder"), false);
+
+  mockCronetBuilder.build.overload().invoke({
+    mUrl: { value: "https://cdn.example.com/feed?page=1" },
+    mMethod: { value: "GET" },
+  });
+  mockHttpEngineBuilder.build.overload().invoke({
+    mUrl: { value: "https://engine.example.com/events" },
+    mHttpMethod: { value: "POST" },
+  });
+
+  mod.flushEvents();
+  const events = sent.filter((m) => m.kind === "batch").flatMap((m) => m.events);
+
+  const cronetEv = events.find((e) => e.api === "Cronet.request");
+  assert.ok(cronetEv, "expected Cronet.request event");
+  assert.equal(cronetEv.args.url, "https://cdn.example.com/feed?page=1");
+  assert.equal(cronetEv.args.host, "cdn.example.com");
+  assert.equal(cronetEv.args.method, "GET");
+  assert.equal(cronetEv.args.thread_name, "CronetCallerThread");
+  assert.equal(cronetEv.args.call_stack, "com.example.cronet.FeedRepo.fetchFeed(FeedRepo.java:53)");
+  assert.ok(/^\d+$/.test(cronetEv.args.req_ts_ms));
+
+  const engineEv = events.find((e) => e.api === "HttpEngine.request");
+  assert.ok(engineEv, "expected HttpEngine.request event");
+  assert.equal(engineEv.args.url, "https://engine.example.com/events");
+  assert.equal(engineEv.args.host, "engine.example.com");
+  assert.equal(engineEv.args.method, "POST");
+  assert.equal(engineEv.args.thread_name, "CronetCallerThread");
+  assert.equal(engineEv.args.call_stack, "com.example.cronet.FeedRepo.fetchFeed(FeedRepo.java:53)");
+  assert.ok(/^\d+$/.test(engineEv.args.req_ts_ms));
+
+  mod.disposeAll();
+  assert.equal(mockCronetBuilder.build.overload().implementation, null);
+  assert.equal(mockHttpEngineBuilder.build.overload().implementation, null);
+});
+
+test("regression: profiles/network.ts extractHostFromUrlString strips authority userinfo@ cleanly for DNS and IPv6 URLs", async () => {
+  const { exports: net } = await loadTsModuleInVm("src/profiles/network.ts", {}, {
+    mockJava: { use: () => { throw new Error("Java unused"); } },
+  });
+
+  // Direct unit checks
+  assert.equal(
+    net.extractHostFromUrlString("https://user:pass@api.example.com:8443/v1?x=1#frag"),
+    "api.example.com"
+  );
+  assert.equal(
+    net.extractHostFromUrlString("https://user@[2001:db8::1]:8443/v1"),
+    "2001:db8::1"
+  );
+  assert.equal(
+    net.extractHostFromUrlString("https://user:p@ss@api.example.com:443/path"),
+    "api.example.com"
+  );
+  assert.equal(
+    net.extractHostFromUrlString("https://api.example.com/users/alice@example.com?email=bob@corp.test#a@b"),
+    "api.example.com"
+  );
+  assert.equal(
+    net.extractHostFromUrlString("http://[::1]:8080/health"),
+    "::1"
+  );
+  assert.equal(
+    net.extractHostFromUrlString("https://user:pass@/path"),
+    ""
+  );
+  assert.equal(
+    net.extractHostFromUrlString("not-a-url"),
+    ""
+  );
+
+  // End-to-end Cronet / HttpEngine hook emission with userinfo@ URLs
+  const sent = [];
+  const mockCronetBuilder = {
+    build: makeJavaMethodMock({ "": function () { return {}; } }),
+  };
+  const mockHttpEngineBuilder = {
+    build: makeJavaMethodMock({ "": function () { return {}; } }),
+  };
+  const { exports: mod } = await loadTsSnippetInVm(
+    `export { disposeAll, flushEvents } from "./src/common/runtime";
+     export { installNetworkJavaHooks } from "./src/profiles/network";`,
+    {
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          if (cls === "android.util.Log") {
+            return { getStackTraceString: () => "java.lang.Throwable\n\tat com.example.AuthClient.send(AuthClient.java:14)" };
+          }
+          if (cls === "java.lang.Throwable") return { $new: () => ({}) };
+          if (cls === "java.lang.Thread") {
+            return { currentThread: () => ({ getName: () => "AuthThread", getStackTrace: () => [] }) };
+          }
+          if (cls === "org.chromium.net.impl.UrlRequestBuilderImpl") return mockCronetBuilder;
+          if (cls === "android.net.http.UrlRequestBuilderImpl") return mockHttpEngineBuilder;
+          throw new Error(`ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+
+  mod.installNetworkJavaHooks(false);
+  mockCronetBuilder.build.overload().invoke({
+    mUrl: { value: "https://user:pass@api.example.com:8443/v1?x=1#frag" },
+    mMethod: { value: "GET" },
+  });
+  mockHttpEngineBuilder.build.overload().invoke({
+    mUrl: { value: "https://user@[2001:db8::1]:8443/v1" },
+    mHttpMethod: { value: "POST" },
+  });
+  mod.flushEvents();
+
+  const events = sent.filter((m) => m.kind === "batch").flatMap((m) => m.events);
+  const cronetEv = events.find((e) => e.api === "Cronet.request");
+  const engineEv = events.find((e) => e.api === "HttpEngine.request");
+  assert.ok(cronetEv);
+  assert.equal(cronetEv.args.host, "api.example.com");
+  assert.ok(engineEv);
+  assert.equal(engineEv.args.host, "2001:db8::1");
+  mod.disposeAll();
+});

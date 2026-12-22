@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -58,14 +59,17 @@ import com.fridascope.app.ui.FridaColors
 import com.fridascope.app.ui.FridaScopeTheme
 import com.fridascope.app.ui.LiveReportScreen
 import com.fridascope.app.ui.SettingsScreen
+import com.fridascope.app.ui.SslCertScreen
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.proxy.ProxyStatus
 import java.util.Locale
 
 private object Routes {
     const val APP_SELECTOR = "app_selector"
     const val LIVE_REPORT = "live_report"
+    const val SSL_CERTS = "ssl_certs"
     const val EVENT_DETAIL = "event_detail"
     const val SETTINGS = "settings"
     const val ABOUT = "about"
@@ -88,6 +92,11 @@ private val SHELL_DESTINATIONS = listOf(
         route = Routes.LIVE_REPORT,
         label = "Trace",
         icon = Icons.Default.PlayArrow,
+    ),
+    ShellDestination(
+        route = Routes.SSL_CERTS,
+        label = "SSL",
+        icon = Icons.Default.Lock,
     ),
     ShellDestination(
         route = Routes.CODESHARE,
@@ -171,6 +180,7 @@ class MainActivity : ComponentActivity() {
             "settings" -> Routes.SETTINGS
             "about" -> Routes.ABOUT
             "codeshare" -> Routes.CODESHARE
+            "ssl", "ssl_certs" -> Routes.SSL_CERTS
             "live_report" -> Routes.LIVE_REPORT
             "app_selector" -> Routes.APP_SELECTOR
             else -> null
@@ -246,6 +256,7 @@ private fun FridaScopeApp(
     val showBottomBar = currentRoute == null || currentRoute in SHELL_ROUTES
 
     val engineState by vm.engineState.collectAsStateWithLifecycle()
+    val proxyState by vm.proxyState.collectAsStateWithLifecycle()
     val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
     val enabledCodeShareCount = remember(codeShareLibrary) { codeShareLibrary.count { it.enabled } }
 
@@ -317,6 +328,7 @@ private fun FridaScopeApp(
                 FridaScopeBottomBar(
                     currentRoute = currentRoute,
                     traceStatus = engineState.status,
+                    proxyRunning = proxyState.status == ProxyStatus.RUNNING,
                     enabledCodeShareCount = enabledCodeShareCount,
                     onSelectRoute = navigateToShellTab,
                 )
@@ -348,6 +360,9 @@ private fun FridaScopeApp(
                         }
                     },
                 )
+            }
+            composable(Routes.SSL_CERTS) {
+                SslCertScreen(vm = vm)
             }
             composable(Routes.EVENT_DETAIL) {
                 EventDetailScreen(
@@ -385,6 +400,7 @@ private fun FridaScopeApp(
 private fun FridaScopeBottomBar(
     currentRoute: String?,
     traceStatus: TraceStatus,
+    proxyRunning: Boolean,
     enabledCodeShareCount: Int,
     onSelectRoute: (String) -> Unit,
 ) {
@@ -417,6 +433,28 @@ private fun FridaScopeBottomBar(
                                         badge = {
                                             Badge(
                                                 containerColor = badgeColor,
+                                                modifier = Modifier.size(8.dp),
+                                            )
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = dest.icon,
+                                            contentDescription = dest.label,
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = dest.icon,
+                                        contentDescription = dest.label,
+                                    )
+                                }
+                            }
+                            Routes.SSL_CERTS -> {
+                                if (proxyRunning) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge(
+                                                containerColor = FridaColors.Primary,
                                                 modifier = Modifier.size(8.dp),
                                             )
                                         },

@@ -19,6 +19,8 @@ object TextBounds {
         "request_body",
         "response_body",
         "extras",
+        "call_stack",
+        "stack_trace",
     )
 
     private val urlLikeKeys = setOf(

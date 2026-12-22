@@ -75,12 +75,15 @@ import com.fridascope.app.DEFAULT_MAX_RENDERED_ROWS
 import com.fridascope.app.FridaScopeViewModel
 import com.fridascope.app.filterAndCapEvents
 import com.fridascope.app.formatByteCount
+import com.fridascope.app.hasCallStack
+import com.fridascope.app.isProxyCapturedEvent
 import com.fridascope.app.resolveDisplayedAvoidRootDetection
 import com.fridascope.app.resolveDisplayedCodeShareSlugs
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.proxy.ProxyStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -115,6 +118,7 @@ fun LiveReportScreen(
     val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
     val viewingSaved by vm.viewingSavedSession.collectAsStateWithLifecycle()
     val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
+    val proxyState by vm.proxyState.collectAsStateWithLifecycle()
 
     var showSessionsSheet by remember { mutableStateOf(false) }
     var selectedReportTab by remember { mutableIntStateOf(0) }
@@ -330,13 +334,30 @@ fun LiveReportScreen(
                 }
             }
 
-            // Active profile badges + transparent Avoid root & CodeShare indicators
-            if (activeProfileLabels.isNotEmpty() || displayedAvoidRootDetection || displayedCodeShareSlugs.isNotEmpty()) {
+            // Active profile badges + transparent Avoid root, Local Proxy & CodeShare indicators
+            val isLocalProxyRunning = proxyState.status == ProxyStatus.RUNNING && proxyState.port != null
+            if (activeProfileLabels.isNotEmpty() || displayedAvoidRootDetection || displayedCodeShareSlugs.isNotEmpty() || isLocalProxyRunning) {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (isLocalProxyRunning) {
+                        Surface(
+                            color = FridaColors.SuccessSurface,
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(1.dp, FridaColors.Primary.copy(alpha = 0.7f)),
+                        ) {
+                            Text(
+                                text = "Proxy :${proxyState.port}",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = FridaColors.Primary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (displayedAvoidRootDetection) {
                         Surface(
                             color = FridaColors.SuccessSurface,
@@ -549,6 +570,99 @@ fun LiveReportScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+                    }
+                }
+            }
+
+            // Script error callout banner: clearly displays full failing script name(s) without truncation
+            val scriptErrors = remember(displayedDetections) {
+                displayedDetections.filter { it.kind == "script-error" }
+            }
+            if (scriptErrors.isNotEmpty()) {
+                val failedScripts = remember(scriptErrors) {
+                    scriptErrors.map { it.signal }.distinct()
+                }
+                val firstErrorLine = remember(scriptErrors) {
+                    scriptErrors.last().detail.lineSequence().firstOrNull()?.trim().orEmpty()
+                }
+                Surface(
+                    color = FridaColors.DangerSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, FridaColors.DangerBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            selectedDetectionKind = "script-error"
+                            selectedReportTab = 1
+                        },
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = "Script error",
+                                    tint = FridaColors.Danger,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = if (failedScripts.size == 1) {
+                                        "FRIDA SCRIPT FAILED"
+                                    } else {
+                                        "FRIDA SCRIPTS FAILED (${failedScripts.size})"
+                                    },
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFFF8A80),
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Inspect",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFF8A80),
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open script errors",
+                                    tint = Color(0xFFFF8A80),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                        failedScripts.forEach { scriptLabel ->
+                            Text(
+                                text = scriptLabel,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = FridaColors.TextPrimary,
+                            )
+                        }
+                        if (firstErrorLine.isNotEmpty()) {
+                            Text(
+                                text = firstErrorLine,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FridaColors.TextMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -1001,14 +1115,25 @@ private fun DetectionsTabContent(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                     )
                                 }
+                                if (d.kind != "script-error") {
+                                    Text(
+                                        text = d.signal,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = FridaColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (d.kind == "script-error") {
                                 Text(
-                                    text = d.signal,
+                                    text = "Script: ${d.signal}",
                                     fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Bold,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = FridaColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    color = Color(0xFFFF8A80),
                                 )
                             }
                             if (d.detail.isNotBlank()) {
@@ -1038,11 +1163,14 @@ private fun AggregatedEventCard(
     onClick: () -> Unit,
 ) {
     val catColor = categoryAccentColor(event.category)
+    val isCodeShareError = event.category == "codeshare" && event.api == "CodeShare.error"
     val isNetworkHttp = event.category == "network" &&
         (!event.args["url"].isNullOrBlank() || !event.args["method"].isNullOrBlank())
-    val formattedArgs = remember(event.args, isNetworkHttp) {
+    val formattedArgs = remember(event.args, isNetworkHttp, isCodeShareError) {
         if (event.args.isEmpty()) {
             ""
+        } else if (isCodeShareError) {
+            event.args["error"] ?: event.args["detail"] ?: event.args.entries.joinToString(" | ") { (k, v) -> "$k=$v" }
         } else if (isNetworkHttp) {
             event.args["url"].orEmpty().ifBlank {
                 event.args.entries.joinToString(" | ") { (k, v) -> "$k=$v" }
@@ -1053,8 +1181,13 @@ private fun AggregatedEventCard(
     }
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = FridaColors.Surface),
-        border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isCodeShareError) FridaColors.DangerSurface else FridaColors.Surface,
+        ),
+        border = BorderStroke(
+            1.dp,
+            if (isCodeShareError) FridaColors.DangerBorder else FridaColors.SurfaceBorder,
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
@@ -1126,17 +1259,89 @@ private fun AggregatedEventCard(
                 }
             }
 
-            if (isNetworkHttp) {
-                val method = event.args["method"].orEmpty()
-                val status = event.args["status"].orEmpty()
-                val reqSize = formatByteCount(event.args["request_body_bytes"])
-                val resSize = formatByteCount(event.args["response_body_bytes"])
-                if (method.isNotEmpty() || status.isNotEmpty() || reqSize != null || resSize != null) {
+            if (isCodeShareError) {
+                val failedScript = event.args["script"].orEmpty()
+                val failedLine = event.args["line"].orEmpty()
+                if (failedScript.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(5.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        Surface(
+                            color = FridaColors.Danger.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            Text(
+                                text = if (failedLine.isNotEmpty()) "FAILED · line $failedLine" else "FAILED",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFFF8A80),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                        Text(
+                            text = failedScript,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = FridaColors.TextPrimary,
+                        )
+                    }
+                }
+            }
+
+            if (isNetworkHttp) {
+                val isProxyEvent = isProxyCapturedEvent(event)
+                val eventHasStack = hasCallStack(event)
+                val method = event.args["method"].orEmpty()
+                val status = event.args["status"].orEmpty()
+                val statusMessage = event.args["status_message"].orEmpty()
+                val netError = event.args["error"].orEmpty()
+                val reqSize = formatByteCount(event.args["request_body_bytes"])
+                val resSize = formatByteCount(event.args["response_body_bytes"])
+                if (isProxyEvent || eventHasStack || method.isNotEmpty() || status.isNotEmpty() ||
+                    netError.isNotEmpty() || reqSize != null || resSize != null
+                ) {
+                    Spacer(modifier = Modifier.height(5.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (isProxyEvent) {
+                            Surface(
+                                color = FridaColors.Primary.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(1.dp, FridaColors.Primary.copy(alpha = 0.5f)),
+                            ) {
+                                Text(
+                                    text = "PROXY",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FridaColors.Primary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                        if (eventHasStack) {
+                            val stackAccent = Color(0xFFCE93D8)
+                            Surface(
+                                color = stackAccent.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(1.dp, stackAccent.copy(alpha = 0.5f)),
+                            ) {
+                                Text(
+                                    text = "STACK",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = stackAccent,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                         if (method.isNotEmpty()) {
                             Surface(
                                 color = FridaColors.Secondary.copy(alpha = 0.14f),
@@ -1154,17 +1359,38 @@ private fun AggregatedEventCard(
                         }
                         if (status.isNotEmpty()) {
                             val stColor = httpStatusColor(status)
+                            val statusLabel = if (statusMessage.isNotEmpty() && statusMessage.length <= 20) {
+                                "HTTP $status $statusMessage"
+                            } else {
+                                "HTTP $status"
+                            }
                             Surface(
-                                color = stColor.copy(alpha = 0.14f),
+                                color = stColor.copy(alpha = 0.16f),
                                 shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(1.dp, stColor.copy(alpha = 0.45f)),
                             ) {
                                 Text(
-                                    text = status,
+                                    text = statusLabel,
                                     fontFamily = FontFamily.Monospace,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = stColor,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        } else if (netError.isNotEmpty()) {
+                            Surface(
+                                color = FridaColors.Danger.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(1.dp, FridaColors.Danger.copy(alpha = 0.45f)),
+                            ) {
+                                Text(
+                                    text = "HTTP ERR",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = FridaColors.Danger,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                 )
                             }
                         }

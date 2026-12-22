@@ -1,6 +1,7 @@
 package com.fridascope.app
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,6 +9,7 @@ import com.fridascope.app.root.RootFridaServerManager
 import com.fridascope.app.root.ServerDiagnostics
 import com.fridascope.app.root.ServerHealthKind
 import com.fridascope.app.service.TraceForegroundService
+import com.fridascope.app.ssl.SslEnvironmentStatus
 import com.fridascope.engine.codeshare.CachedCodeShareScript
 import com.fridascope.engine.codeshare.CodeShareClient
 import com.fridascope.engine.codeshare.CodeShareSummary
@@ -20,6 +22,10 @@ import com.fridascope.engine.model.SessionStorageStats
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.StoredPayload
+import com.fridascope.engine.proxy.ProxySnapshot
+import com.fridascope.engine.proxy.ProxyStatus
+import com.fridascope.engine.ssl.CaCertificateInfo
+import com.fridascope.engine.ssl.LocalCaGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +46,10 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val engine = app.traceEngine
     private val codeShareStore = app.codeShareStore
     private val codeShareClient = app.codeShareClient
+    private val localCaStore = app.localCaStore
+    private val sslCertInstallManager = app.sslCertInstallManager
+    private val proxySettingsController = app.proxySettingsController
+    private val localHttpProxy = app.localHttpProxy
 
     private val catalogRepository = AppCatalogRepository(application)
     private val appPreferences = AppPreferences(application)
@@ -160,6 +170,32 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val _codeSharePreviewScript = MutableStateFlow<CachedCodeShareScript?>(null)
     val codeSharePreviewScript: StateFlow<CachedCodeShareScript?> = _codeSharePreviewScript.asStateFlow()
 
+    private val _caInfo = MutableStateFlow<CaCertificateInfo?>(null)
+    val caInfo: StateFlow<CaCertificateInfo?> = _caInfo.asStateFlow()
+
+    private val _sslEnvStatus = MutableStateFlow<SslEnvironmentStatus?>(null)
+    val sslEnvStatus: StateFlow<SslEnvironmentStatus?> = _sslEnvStatus.asStateFlow()
+
+    private val _sslBusyAction = MutableStateFlow<String?>(null)
+    val sslBusyAction: StateFlow<String?> = _sslBusyAction.asStateFlow()
+
+    private val _sslMessage = MutableStateFlow<String?>(null)
+    val sslMessage: StateFlow<String?> = _sslMessage.asStateFlow()
+
+    val proxyState: StateFlow<ProxySnapshot> = localHttpProxy.state
+
+    private val _proxyPort = MutableStateFlow(appPreferences.getProxyPort())
+    val proxyPort: StateFlow<Int> = _proxyPort.asStateFlow()
+
+    private val _autoGlobalProxy = MutableStateFlow(appPreferences.isAutoGlobalProxyEnabled())
+    val autoGlobalProxy: StateFlow<Boolean> = _autoGlobalProxy.asStateFlow()
+
+    private val _kernelSuPersistCa = MutableStateFlow(appPreferences.isKernelSuPersistCaEnabled())
+    val kernelSuPersistCa: StateFlow<Boolean> = _kernelSuPersistCa.asStateFlow()
+
+    private val _activeGlobalHttpProxy = MutableStateFlow<String?>(null)
+    val activeGlobalHttpProxy: StateFlow<String?> = _activeGlobalHttpProxy.asStateFlow()
+
     private var codeShareSearchLoadedOnce = false
 
     init {
@@ -172,6 +208,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         refreshInstalledApps()
         refreshSavedSessions()
         checkServerHealth()
+        refreshSslStatus()
 
         viewModelScope.launch {
             var lastStatus: TraceStatus? = null
@@ -732,6 +769,358 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         val safePkg = rawPkg.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val shortSid = rawSid.take(8).replace(Regex("[^A-Za-z0-9_-]"), "")
         return "fridascope-$safePkg-$shortSid.json"
+    }
+
+    fun clearSslMessage() {
+        _sslMessage.value = null
+    }
+
+    fun refreshSslStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshSslStatusBlocking()
+        }
+    }
+
+    private fun refreshSslStatusBlocking() {
+        val info = runCatching { localCaStore.inspect() }.getOrNull()
+        _caInfo.value = info
+        val env = runCatching { sslCertInstallManager.probeEnvironment(info) }.getOrNull()
+        if (env != null) {
+            _sslEnvStatus.value = env
+            _activeGlobalHttpProxy.value = env.activeGlobalHttpProxy
+                ?: runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+        } else {
+            _activeGlobalHttpProxy.value = runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+        }
+    }
+
+    fun createOrReplaceCa(replace: Boolean) {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = if (replace) "Replacing local CA..." else "Creating local CA..."
+            try {
+                val created = runCatching {
+                    if (replace) {
+                        localCaStore.createOrReplace()
+                    } else {
+                        localCaStore.createIfMissing()
+                    }
+                }
+                created.fold(
+                    onSuccess = {
+                        if (replace && localHttpProxy.state.value.status == ProxyStatus.RUNNING) {
+                            localHttpProxy.invalidateCertificateCache()
+                        }
+                        refreshSslStatusBlocking()
+                        val fileName = _caInfo.value?.androidCertFileName.orEmpty()
+                        _sslMessage.value = if (replace) {
+                            "Replaced local CA ($fileName). Re-install to certificate stores & re-stage DER."
+                        } else {
+                            "Local CA ready ($fileName)."
+                        }
+                    },
+                    onFailure = { err ->
+                        _sslMessage.value = "CA generation failed: ${err.message ?: err.javaClass.simpleName}"
+                    },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun removeCa() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Removing local CA..."
+            try {
+                val snap = localHttpProxy.state.value
+                val wasProxyRunning = snap.status == ProxyStatus.RUNNING
+                val stoppedPort = snap.port
+                if (wasProxyRunning) {
+                    runCatching { localHttpProxy.stop() }
+                }
+                val currentGlobal = _activeGlobalHttpProxy.value
+                    ?: if (!app.appliedGlobalProxyByApp && stoppedPort != null) {
+                        runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+                    } else {
+                        null
+                    }
+                var clearedGlobal = false
+                if (shouldAutoClearGlobalProxyOnStop(
+                        appliedByApp = app.appliedGlobalProxyByApp,
+                        activeGlobalProxy = currentGlobal,
+                        stoppedPort = stoppedPort,
+                    )
+                ) {
+                    val clearResult = proxySettingsController.clearGlobalProxy()
+                    app.appliedGlobalProxyByApp = false
+                    app.appliedGlobalProxyEndpoint = null
+                    clearedGlobal = clearResult.isSuccess
+                }
+                val removed = runCatching { localCaStore.remove() }.getOrDefault(false)
+                refreshSslStatusBlocking()
+                _sslMessage.value = buildString {
+                    append(if (removed) "Removed local CA key & certificate." else "No local CA files were present.")
+                    if (wasProxyRunning) append(" Stopped local proxy.")
+                    if (clearedGlobal) append(" Cleared global HTTP proxy.")
+                }
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun stageDerCert() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Staging DER certificate..."
+            try {
+                val info = localCaStore.inspect()
+                if (info == null) {
+                    _sslMessage.value = "Create a local CA first before staging DER."
+                    return@launch
+                }
+                val result = sslCertInstallManager.stageDerCertificate(
+                    sourceDerFile = localCaStore.certDerFile,
+                    expectedDerSha256Hex = info.derSha256Hex,
+                )
+                refreshSslStatusBlocking()
+                _sslMessage.value = result.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to stage DER certificate" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun removeStagedDerCert() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Removing staged DER..."
+            try {
+                val result = sslCertInstallManager.removeStagedDerCertificate()
+                refreshSslStatusBlocking()
+                _sslMessage.value = result.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to remove staged DER certificate" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    suspend fun buildUserCertInstallIntent(): Intent? =
+        withContext(Dispatchers.IO) {
+            val ca = runCatching { localCaStore.load() }.getOrNull() ?: return@withContext null
+            sslCertInstallManager.createUserInstallIntent(ca)
+        }
+
+    fun removeUserStoreCert() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Removing CA from user store..."
+            try {
+                val info = localCaStore.inspect()
+                if (info == null) {
+                    _sslMessage.value = "No active local CA to resolve user store filename."
+                    return@launch
+                }
+                val result = sslCertInstallManager.removeFromUserStoreRoot(info.androidCertFileName)
+                refreshSslStatusBlocking()
+                _sslMessage.value = result.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to remove CA from user store" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun installSystemStoreCert() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Installing CA to system/APEX store..."
+            try {
+                val info = localCaStore.inspect()
+                if (info == null) {
+                    _sslMessage.value = "Create a local CA first before installing to system store."
+                    return@launch
+                }
+                val result = sslCertInstallManager.installToSystemStore(
+                    sourcePemFile = localCaStore.certPemFile,
+                    certFileName = info.androidCertFileName,
+                    persistKernelSuModule = _kernelSuPersistCa.value,
+                )
+                refreshSslStatusBlocking()
+                _sslMessage.value = result.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to install CA to system store" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun removeSystemStoreCert() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Removing CA from system/APEX store..."
+            try {
+                val info = localCaStore.inspect()
+                if (info == null) {
+                    _sslMessage.value = "No active local CA to resolve system store filename."
+                    return@launch
+                }
+                val result = sslCertInstallManager.removeFromSystemStore(info.androidCertFileName)
+                refreshSslStatusBlocking()
+                _sslMessage.value = result.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to remove CA from system store" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    suspend fun resolveCaExportBytes(pem: Boolean): Pair<String, ByteArray>? =
+        withContext(Dispatchers.IO) {
+            val ca = runCatching { localCaStore.load() }.getOrNull() ?: return@withContext null
+            val info = LocalCaGenerator.inspectCertificate(
+                certificate = ca.certificate,
+                certificateDer = ca.certificateDer,
+                certificatePem = ca.certificatePem,
+            )
+            if (pem) {
+                info.androidCertFileName to ca.certificatePem.toByteArray(Charsets.UTF_8)
+            } else {
+                "fridascope-ca.crt" to ca.certificateDer.copyOf()
+            }
+        }
+
+    fun setProxyPort(port: Int): Boolean {
+        if (!appPreferences.setProxyPort(port)) return false
+        _proxyPort.value = port
+        return true
+    }
+
+    fun setAutoGlobalProxy(enabled: Boolean) {
+        appPreferences.setAutoGlobalProxy(enabled)
+        _autoGlobalProxy.value = enabled
+    }
+
+    fun setKernelSuPersistCa(enabled: Boolean) {
+        appPreferences.setKernelSuPersistCa(enabled)
+        _kernelSuPersistCa.value = enabled
+    }
+
+    fun startLocalProxy() {
+        if (_sslBusyAction.value != null) return
+        val port = _proxyPort.value
+        val autoApplyGlobal = _autoGlobalProxy.value
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Starting local proxy on 127.0.0.1:$port..."
+            try {
+                runCatching { localCaStore.createIfMissing() }.getOrElse { err ->
+                    _sslMessage.value = "Failed to initialize local CA: ${err.message ?: err.javaClass.simpleName}"
+                    return@launch
+                }
+                _caInfo.value = runCatching { localCaStore.inspect() }.getOrNull()
+
+                // Start without caOverride so LocalHttpProxy always resolves the active CA from
+                // localCaStore.load() (allowing live CA replacement + cache invalidation cleanly).
+                val startResult = localHttpProxy.start(port = port)
+                startResult.fold(
+                    onSuccess = { boundPort ->
+                        var suffix = ""
+                        if (autoApplyGlobal) {
+                            val globalRes = proxySettingsController.applyGlobalProxy(boundPort)
+                            globalRes.fold(
+                                onSuccess = { endpoint ->
+                                    app.appliedGlobalProxyByApp = true
+                                    app.appliedGlobalProxyEndpoint = endpoint
+                                    suffix = " · global http_proxy set to $endpoint"
+                                },
+                                onFailure = { err ->
+                                    app.appliedGlobalProxyByApp = false
+                                    app.appliedGlobalProxyEndpoint = null
+                                    suffix = " · global proxy failed: ${err.message ?: "root error"}"
+                                },
+                            )
+                        }
+                        refreshSslStatusBlocking()
+                        _sslMessage.value = "Local proxy listening on 127.0.0.1:$boundPort$suffix"
+                    },
+                    onFailure = { err ->
+                        refreshSslStatusBlocking()
+                        _sslMessage.value = "Proxy failed to start: ${err.message ?: err.javaClass.simpleName}"
+                    },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun stopLocalProxy() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Stopping local proxy..."
+            try {
+                val stoppedPort = localHttpProxy.state.value.port
+                runCatching { localHttpProxy.stop() }
+                val currentGlobal = _activeGlobalHttpProxy.value
+                    ?: if (!app.appliedGlobalProxyByApp && stoppedPort != null) {
+                        runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+                    } else {
+                        null
+                    }
+                var suffix = ""
+                if (shouldAutoClearGlobalProxyOnStop(
+                        appliedByApp = app.appliedGlobalProxyByApp,
+                        activeGlobalProxy = currentGlobal,
+                        stoppedPort = stoppedPort,
+                    )
+                ) {
+                    val clearRes = proxySettingsController.clearGlobalProxy()
+                    app.appliedGlobalProxyByApp = false
+                    app.appliedGlobalProxyEndpoint = null
+                    suffix = clearRes.fold(
+                        onSuccess = { " · cleared global HTTP proxy" },
+                        onFailure = { " · failed to clear global proxy: ${it.message}" },
+                    )
+                }
+                refreshSslStatusBlocking()
+                _sslMessage.value = "Local proxy stopped$suffix"
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun clearGlobalHttpProxy() {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Clearing Android global HTTP proxy..."
+            try {
+                val res = proxySettingsController.clearGlobalProxy()
+                app.appliedGlobalProxyByApp = false
+                app.appliedGlobalProxyEndpoint = null
+                refreshSslStatusBlocking()
+                _sslMessage.value = res.fold(
+                    onSuccess = { it },
+                    onFailure = { it.message ?: "Failed to clear global HTTP proxy" },
+                )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
     }
 
     override fun onCleared() {

@@ -295,6 +295,97 @@ fun formatByteCount(rawBytes: String?): String? {
 }
 
 /**
+ * Parses a captured Java/native call stack string into clean, trimmed frame lines.
+ * Strips optional leading `at ` prefixes and ignores blank lines or synthetic
+ * `java.lang.Throwable` / `java.lang.Exception` header lines.
+ */
+fun parseCallStackFrames(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    val out = ArrayList<String>()
+    for (line in raw.lineSequence()) {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) continue
+        if (trimmed == "java.lang.Throwable" || trimmed == "java.lang.Exception") continue
+        val cleaned = if (trimmed.startsWith("at ")) {
+            trimmed.removePrefix("at ").trim()
+        } else {
+            trimmed
+        }
+        if (cleaned.isNotEmpty()) {
+            out.add(cleaned)
+        }
+    }
+    return out
+}
+
+/**
+ * Returns `true` when [event] was captured by FridaScope's local HTTP/HTTPS inspection proxy.
+ */
+fun isProxyCapturedEvent(event: TraceEvent): Boolean {
+    val source = event.args["source"]?.trim()?.lowercase(Locale.US)
+    val captureSource = event.args["capture_source"]?.trim()?.lowercase(Locale.US)
+    return source == "proxy" ||
+        captureSource == "local_proxy" ||
+        captureSource == "proxy" ||
+        !event.args["proxy_exchange_id"].isNullOrBlank() ||
+        event.api.startsWith("Proxy.", ignoreCase = true)
+}
+
+/**
+ * Returns `true` when [event] carries at least one non-blank call stack frame.
+ */
+fun hasCallStack(event: TraceEvent): Boolean =
+    parseCallStackFrames(event.args["call_stack"] ?: event.args["stack_trace"]).isNotEmpty()
+
+/**
+ * Human-readable capture source label for network trace events.
+ */
+fun resolveNetworkCaptureSource(event: TraceEvent): String =
+    if (isProxyCapturedEvent(event)) "Proxy" else "Frida"
+
+/**
+ * Returns `true` when Android's global `http_proxy` setting still points to a loopback
+ * address (`127.0.0.1:*`, `localhost:*`, `[::1]:*`) while FridaScope's local proxy is
+ * not running — indicating device traffic could stall until cleared.
+ */
+fun isDanglingLoopbackProxy(
+    activeGlobalProxy: String?,
+    proxyRunning: Boolean,
+): Boolean {
+    if (proxyRunning) return false
+    val normalized = activeGlobalProxy?.trim()?.lowercase(Locale.US) ?: return false
+    if (normalized.isEmpty()) return false
+    return normalized.startsWith("127.0.0.1:") ||
+        normalized == "127.0.0.1" ||
+        normalized.startsWith("localhost:") ||
+        normalized == "localhost" ||
+        normalized.startsWith("[::1]:") ||
+        normalized == "[::1]" ||
+        normalized.startsWith("::1:")
+}
+
+/**
+ * Determines whether stopping FridaScope's local proxy (which was listening on [stoppedPort])
+ * should automatically clear Android's global `http_proxy` setting.
+ *
+ * Returns `true` when FridaScope's application-scoped ownership flag ([appliedByApp]) is set,
+ * or when [activeGlobalProxy] matches the stopped proxy's loopback endpoint
+ * (`127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>`).
+ */
+fun shouldAutoClearGlobalProxyOnStop(
+    appliedByApp: Boolean,
+    activeGlobalProxy: String?,
+    stoppedPort: Int?,
+): Boolean {
+    if (appliedByApp) return true
+    val port = stoppedPort?.takeIf { it in 1..65535 } ?: return false
+    val normalized = activeGlobalProxy?.trim()?.lowercase(Locale.US) ?: return false
+    return normalized == "127.0.0.1:$port" ||
+        normalized == "localhost:$port" ||
+        normalized == "[::1]:$port"
+}
+
+/**
  * Renders a [TraceEvent] as pretty-printed canonical JSON (using optional hydrated full bodies).
  */
 fun formatEventAsJson(

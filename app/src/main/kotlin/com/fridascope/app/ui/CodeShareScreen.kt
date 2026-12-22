@@ -91,6 +91,7 @@ fun CodeShareScreen(
     vm: FridaScopeViewModel,
 ) {
     val library by vm.codeShareLibrary.collectAsStateWithLifecycle()
+    val engineState by vm.engineState.collectAsStateWithLifecycle()
     val searchQuery by vm.codeShareSearchQuery.collectAsStateWithLifecycle()
     val searchResults by vm.codeShareSearchResults.collectAsStateWithLifecycle()
     val searching by vm.codeShareSearching.collectAsStateWithLifecycle()
@@ -110,6 +111,17 @@ fun CodeShareScreen(
     }
     val enabledCount = remember(library) {
         library.count { it.enabled }
+    }
+    val scriptErrorsBySlug = remember(engineState.detections) {
+        val map = LinkedHashMap<String, String>()
+        for (det in engineState.detections) {
+            if (det.kind == "script-error" && det.signal.startsWith("CodeShare: ")) {
+                val slug = det.signal.removePrefix("CodeShare: ").trim().lowercase()
+                val firstLine = det.detail.lineSequence().firstOrNull()?.trim().orEmpty()
+                map[slug] = firstLine.ifEmpty { "Script runtime error" }
+            }
+        }
+        map
     }
 
     LaunchedEffect(statusMsg) {
@@ -550,6 +562,7 @@ fun CodeShareScreen(
                                 CachedCodeShareCard(
                                     script = script,
                                     isBusy = isBusy,
+                                    lastErrorSummary = scriptErrorsBySlug[script.fullSlug.lowercase()],
                                     onToggleEnabled = { enabled ->
                                         vm.toggleCodeShareEnabled(script.fullSlug, enabled)
                                     },
@@ -764,17 +777,23 @@ private fun CodeShareSummaryCard(
 private fun CachedCodeShareCard(
     script: CachedCodeShareScript,
     isBusy: Boolean,
+    lastErrorSummary: String? = null,
     onToggleEnabled: (Boolean) -> Unit,
     onInspect: () -> Unit,
     onRefresh: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val hasError = !lastErrorSummary.isNullOrBlank()
     Surface(
         color = FridaColors.Surface,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
             1.dp,
-            if (script.enabled) FridaColors.Primary.copy(alpha = 0.65f) else FridaColors.SurfaceBorder,
+            when {
+                hasError -> FridaColors.DangerBorder
+                script.enabled -> FridaColors.Primary.copy(alpha = 0.65f)
+                else -> FridaColors.SurfaceBorder
+            },
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -832,6 +851,23 @@ private fun CachedCodeShareCard(
                 MetaBadge(
                     text = "${script.source.length} chars",
                     color = FridaColors.TextMuted,
+                )
+                if (hasError) {
+                    MetaBadge(
+                        text = "FAILED IN LAST TRACE",
+                        color = FridaColors.Danger,
+                    )
+                }
+            }
+
+            if (hasError) {
+                Text(
+                    text = lastErrorSummary.orEmpty(),
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFF8A80),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 

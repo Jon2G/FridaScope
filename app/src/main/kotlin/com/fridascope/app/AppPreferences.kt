@@ -73,6 +73,28 @@ class AppPreferences(
         return store.putIntSync(KEY_FRIDA_PORT, port)
     }
 
+    fun getProxyPort(): Int {
+        val raw = store.getInt(KEY_PROXY_PORT, DEFAULT_PROXY_PORT)
+        return if (raw in 1..65535) raw else DEFAULT_PROXY_PORT
+    }
+
+    fun setProxyPort(port: Int): Boolean {
+        if (port !in 1..65535) return false
+        return store.putIntSync(KEY_PROXY_PORT, port)
+    }
+
+    fun isAutoGlobalProxyEnabled(): Boolean =
+        store.getBoolean(KEY_AUTO_GLOBAL_PROXY, DEFAULT_AUTO_GLOBAL_PROXY)
+
+    fun setAutoGlobalProxy(enabled: Boolean): Boolean =
+        store.putBooleanSync(KEY_AUTO_GLOBAL_PROXY, enabled)
+
+    fun isKernelSuPersistCaEnabled(): Boolean =
+        store.getBoolean(KEY_KSU_PERSIST_CA, DEFAULT_KSU_PERSIST_CA)
+
+    fun setKernelSuPersistCa(enabled: Boolean): Boolean =
+        store.putBooleanSync(KEY_KSU_PERSIST_CA, enabled)
+
     companion object {
         const val PREFS_NAME = "fridascope_settings"
         const val KEY_AVOID_ROOT_DETECTION = "avoid_root_detection"
@@ -81,6 +103,12 @@ class AppPreferences(
         const val DEFAULT_CAPTURE_NETWORK_BODIES = true
         const val KEY_FRIDA_PORT = "frida_port"
         const val DEFAULT_FRIDA_PORT = 27042
+        const val KEY_PROXY_PORT = "local_proxy_port"
+        const val DEFAULT_PROXY_PORT = 8888
+        const val KEY_AUTO_GLOBAL_PROXY = "auto_global_proxy"
+        const val DEFAULT_AUTO_GLOBAL_PROXY = false
+        const val KEY_KSU_PERSIST_CA = "ksu_persist_ca"
+        const val DEFAULT_KSU_PERSIST_CA = true
 
         fun parseValidPort(raw: String): Int? =
             raw.trim().toIntOrNull()?.takeIf { it in 1..65535 }

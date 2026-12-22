@@ -234,4 +234,107 @@ class CodeShareTest {
             },
         )
     }
+
+    @Test
+    fun `TraceEngine attributes async, sync, and compile-time Frida script errors to the exact failing script`() {
+        val scriptA = CachedCodeShareScript(
+            owner = "alice",
+            slug = "script-a",
+            projectName = "Script A",
+            source = "var a = 1;\nvar b = 2;\nconsole.log(a + b);",
+            enabled = true,
+        )
+        val scriptB = CachedCodeShareScript(
+            owner = "bob",
+            slug = "broken-b",
+            projectName = "Broken B",
+            source = "setTimeout(function() {\n  nonExistentFn();\n}, 10);",
+            enabled = true,
+        )
+        val baseScript = "// line 1\n// line 2\n// line 3\n"
+        val composed = HookAssetLoader.composeWithCodeShare(baseScript, listOf(scriptA, scriptB))
+        val segB = composed.sourceMap.segments.first { it.codeShareSlug == "bob/broken-b" }
+        val targetGlobalLine = segB.startLine + 1 // local line 2 ("  nonExistentFn();")
+
+        var capturedCallback: NativeSessionCallback? = null
+        val transport = object : FridaTransport {
+            override fun fridaVersion(): String = "17.32.1"
+            override fun pingServer(address: String): String = "ok"
+            override fun startSession(
+                address: String,
+                packageName: String,
+                attachMode: AttachMode,
+                scriptSource: String,
+                callback: NativeSessionCallback,
+            ): ActiveTransportSession {
+                capturedCallback = callback
+                return object : ActiveTransportSession {
+                    override val pid: Int = 9999
+                    override fun postMessage(messageJson: String) = Unit
+                    override fun close() = Unit
+                }
+            }
+        }
+
+        val engine = TraceEngine(
+            transport = transport,
+            scriptLoaderWithFullOptions = { _, _, _ -> baseScript },
+        )
+
+        assertTrue(
+            engine.startTrace(
+                packageName = "com.example.app",
+                attachMode = AttachMode.SPAWN,
+                profiles = setOf(HookProfile.LIFECYCLE),
+                codeShareScripts = listOf(scriptA, scriptB),
+            ).isSuccess,
+        )
+
+        // 1. Async Frida error with lineNumber inside bob/broken-b
+        capturedCallback?.onScriptMessage(
+            """{"type":"error","description":"ReferenceError: nonExistentFn is not defined","lineNumber":$targetGlobalLine,"stack":"ReferenceError: nonExistentFn is not defined\n    at <anonymous> (/script1.js:$targetGlobalLine)"}""",
+        )
+        // 2. Sync CodeShare error sent via script_error payload from alice/script-a
+        capturedCallback?.onScriptMessage(
+            """{"type":"send","payload":{"kind":"script_error","script":"alice/script-a","detail":"TypeError: boom"}}""",
+        )
+        // 3. Built-in agent error on line 2
+        capturedCallback?.onScriptMessage(
+            """{"type":"error","description":"Error: builtin fault","lineNumber":2,"stack":"Error: builtin fault\n    at /script1.js:2"}""",
+        )
+
+        val report = engine.stopTrace()
+        assertNotNull(report)
+        val scriptErrors = report!!.detections.filter { it.kind == "script-error" }
+        assertEquals(3, scriptErrors.size)
+        assertEquals("CodeShare: bob/broken-b", scriptErrors[0].signal)
+        assertTrue(scriptErrors[0].detail.startsWith("line 2:"))
+        assertEquals("CodeShare: alice/script-a", scriptErrors[1].signal)
+        assertTrue(scriptErrors[1].detail.contains("TypeError: boom"))
+        assertEquals(HookAssetLoader.BUILTIN_SCRIPT_NAME, scriptErrors[2].signal)
+        assertTrue(scriptErrors[2].detail.startsWith("line 2:"))
+
+        // Async CodeShare error also surfaces as a codeshare event
+        val csErrEvent = report.events.firstOrNull { it.category == "codeshare" && it.api == "CodeShare.error" }
+        assertNotNull(csErrEvent)
+        assertEquals("bob/broken-b", csErrEvent!!.args["script"])
+        assertEquals("2", csErrEvent.args["line"])
+
+        // 4. Error thrown inside bundled frida-java-bridge (lineNumber inside builtin segment)
+        //    when called from CodeShare script B must still attribute to CodeShare: bob/broken-b!
+        val bridgeThrowAttr = composed.sourceMap.resolve(
+            lineNumber = 2,
+            stack = """
+                Error: BufferedInputStream(): argument types do not match any of:
+                    at throwOverloadError (/fridascope-agent.js:2:20)
+                    at value (/fridascope-agent.js:3:10)
+                    at <anonymous> (/fridascope-agent.js:$targetGlobalLine:15)
+            """.trimIndent(),
+            description = "Error: BufferedInputStream(): argument types do not match",
+        )
+        assertEquals("CodeShare: bob/broken-b", bridgeThrowAttr.scriptName)
+        assertTrue(bridgeThrowAttr.isCodeShare)
+        assertEquals("bob/broken-b", bridgeThrowAttr.codeShareSlug)
+        assertEquals(2, bridgeThrowAttr.localLine)
+    }
 }

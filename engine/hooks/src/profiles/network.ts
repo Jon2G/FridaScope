@@ -24,18 +24,42 @@ const FRIDA_DEFAULT_PORT = 27042;
 const MAX_SANE_SEND_LEN = 64 * 1024 * 1024;
 const MAX_HTTP_HEADERS = 32;
 const MAX_TRACKED_HUC_CONNS = 256;
+const MAX_STASHED_ENQUEUE_STACKS = 256;
+const DEFAULT_STACK_MAX_FRAMES = 16;
+const MAX_STACK_TRACE_CHARS = 2400;
+
+export interface CapturedCallStack {
+  callStack: string;
+  threadName: string;
+}
+
+interface JavaNetworkContext {
+  javaSystem: any;
+  identityHashCode: (obj: any) => number;
+  captureJavaCallStack: (maxFrames?: number) => CapturedCallStack;
+}
+
+interface StashedCallStack {
+  callStack: string;
+  threadName: string;
+  reqTsMs: number;
+}
 
 interface HucConnState {
   url: string;
   host: string;
   method: string;
   startMs: number;
+  reqTsMs: number;
+  callStack: string;
+  threadName: string;
   reqHeaders: string[];
   reqContentType: string;
   reqChunks: Uint8Array[];
   reqCapturedBytes: number;
   reqTotalBytes: number;
   status: string;
+  statusMessage: string;
   resHeaders: string;
   resContentType: string;
   resContentEncoding: string;
@@ -44,6 +68,271 @@ interface HucConnState {
   resTotalBytes: number;
   durationMs: number;
   emittedExchange: boolean;
+}
+
+const INTERNAL_STACK_FRAME_PREFIXES = [
+  "dalvik.system.VMStack",
+  "java.lang.Thread.getStackTrace",
+  "android.util.Log.getStackTraceString",
+  "com.fridascope.",
+  "re.frida.",
+  "java.lang.reflect.Method.invoke",
+  "java.lang.reflect.Proxy",
+];
+
+function isInternalStackFrame(frame: string): boolean {
+  for (let i = 0; i < INTERNAL_STACK_FRAME_PREFIXES.length; i++) {
+    if (frame.startsWith(INTERNAL_STACK_FRAME_PREFIXES[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function formatJavaStackTrace(
+  rawStack: string,
+  maxFrames: number = DEFAULT_STACK_MAX_FRAMES,
+  maxChars: number = MAX_STACK_TRACE_CHARS
+): string {
+  if (!rawStack || typeof rawStack !== "string") return "";
+  const frameCap =
+    Number.isFinite(maxFrames) && maxFrames > 0
+      ? Math.floor(maxFrames)
+      : DEFAULT_STACK_MAX_FRAMES;
+  const charCap =
+    Number.isFinite(maxChars) && maxChars > 0
+      ? Math.floor(maxChars)
+      : MAX_STACK_TRACE_CHARS;
+
+  const lines = rawStack.split(/\r?\n/);
+  const frames: string[] = [];
+
+  for (let i = 0; i < lines.length && frames.length < frameCap; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    if (
+      /^(?:Caused by:\s*)?java\.lang\.(?:Throwable|Exception)(?::.*)?$/.test(trimmed) ||
+      /^\.\.\.\s+\d+\s+more$/.test(trimmed)
+    ) {
+      continue;
+    }
+    const frame = trimmed.replace(/^at\s+/, "").trim();
+    if (!frame) continue;
+    if (isInternalStackFrame(frame)) continue;
+    frames.push(frame);
+  }
+
+  if (frames.length === 0) return "";
+  const joined = frames.join("\n");
+  if (joined.length <= charCap) {
+    return joined;
+  }
+  if (charCap <= 3) {
+    return joined.slice(0, charCap);
+  }
+  return joined.slice(0, charCap - 3) + "...";
+}
+
+function safeJavaUse(className: string): any {
+  try {
+    return Java.use(className);
+  } catch {
+    return null;
+  }
+}
+
+function createJavaNetworkContext(): JavaNetworkContext {
+  // Cache core Java wrappers once at hook install time to avoid per-request Java.use overhead.
+  const javaLog = safeJavaUse("android.util.Log");
+  const javaThrowable = safeJavaUse("java.lang.Throwable");
+  const javaThread = safeJavaUse("java.lang.Thread");
+  const javaSystem = safeJavaUse("java.lang.System");
+
+  let nextFallbackId = 1;
+  const fallbackIds = new WeakMap<object, number>();
+
+  const identityHashCode = (obj: any): number => {
+    if (obj === null || obj === undefined) return 0;
+    if (javaSystem !== null) {
+      try {
+        return Number(javaSystem.identityHashCode(obj));
+      } catch {
+        // Fall through to WeakMap fallback.
+      }
+    }
+    if (typeof obj === "object") {
+      let existing = fallbackIds.get(obj);
+      if (existing === undefined) {
+        existing = nextFallbackId++;
+        fallbackIds.set(obj, existing);
+      }
+      return existing;
+    }
+    return 0;
+  };
+
+  const captureJavaCallStack = (
+    maxFrames: number = DEFAULT_STACK_MAX_FRAMES
+  ): CapturedCallStack => {
+    let threadName = "";
+    let rawStack = "";
+
+    if (javaThread !== null) {
+      try {
+        const current = javaThread.currentThread();
+        if (current !== null && current !== undefined) {
+          try {
+            const name = current.getName();
+            if (name !== null && name !== undefined) {
+              threadName = safeStr(name, 128);
+            }
+          } catch {
+            // Best-effort thread name.
+          }
+        }
+      } catch {
+        // Best-effort thread lookup.
+      }
+    }
+
+    // Primary path: android.util.Log.getStackTraceString(Throwable.$new())
+    // Avoids object-array marshalling on Android 17 / API 37 ART.
+    if (javaLog !== null && javaThrowable !== null) {
+      try {
+        const throwable = javaThrowable.$new();
+        const traceStr = javaLog.getStackTraceString(throwable);
+        if (traceStr !== null && traceStr !== undefined) {
+          rawStack = String(traceStr);
+        }
+      } catch {
+        // Fall through to Thread.currentThread().getStackTrace() fallback.
+      }
+    }
+
+    if (!rawStack && javaThread !== null) {
+      try {
+        const current = javaThread.currentThread();
+        if (current !== null && current !== undefined) {
+          const elems = current.getStackTrace();
+          if (elems !== null && elems !== undefined) {
+            const len = Number(elems.length);
+            if (Number.isFinite(len) && len > 0) {
+              const lines: string[] = [];
+              const scanLimit = Math.min(len, maxFrames + 16);
+              for (let i = 0; i < scanLimit; i++) {
+                try {
+                  const el = elems[i];
+                  if (el !== null && el !== undefined) {
+                    lines.push(`at ${String(el.toString())}`);
+                  }
+                } catch {
+                  // Skip unreadable stack frame element.
+                }
+              }
+              rawStack = lines.join("\n");
+            }
+          }
+        }
+      } catch {
+        // Best-effort fallback.
+      }
+    }
+
+    return {
+      callStack: formatJavaStackTrace(rawStack, maxFrames, MAX_STACK_TRACE_CHARS),
+      threadName,
+    };
+  };
+
+  return {
+    javaSystem,
+    identityHashCode,
+    captureJavaCallStack,
+  };
+}
+
+function attachCallStackArgs(
+  args: Record<string, string>,
+  callStack: string,
+  threadName: string,
+  reqTsMs: number
+): void {
+  if (Number.isFinite(reqTsMs) && reqTsMs > 0) {
+    args.req_ts_ms = String(Math.floor(reqTsMs));
+  }
+  if (callStack) {
+    args.call_stack = callStack;
+  }
+  if (threadName) {
+    args.thread_name = threadName;
+  }
+}
+
+export function extractHostFromUrlString(url: string): string {
+  if (!url || typeof url !== "string") return "";
+  const authMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(url.trim());
+  if (!authMatch) return "";
+  const authority = authMatch[1];
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (!hostPort) return "";
+  if (hostPort.startsWith("[")) {
+    const closeIdx = hostPort.indexOf("]");
+    if (closeIdx <= 1) return "";
+    return safeStr(hostPort.slice(1, closeIdx), 256);
+  }
+  const colonIdx = hostPort.indexOf(":");
+  const host = colonIdx >= 0 ? hostPort.slice(0, colonIdx) : hostPort;
+  return safeStr(host, 256);
+}
+
+function readJavaFieldOrGetter(
+  obj: any,
+  getterNames: string[],
+  fieldNames: string[],
+  maxLen: number
+): string {
+  if (obj === null || obj === undefined) return "";
+  for (let i = 0; i < getterNames.length; i++) {
+    const getter = getterNames[i];
+    try {
+      if (typeof obj[getter] === "function") {
+        const val = obj[getter]();
+        if (val !== null && val !== undefined) {
+          const s = safeStr(val, maxLen);
+          if (s) return s;
+        }
+      }
+    } catch {
+      // Try next getter.
+    }
+  }
+  for (let i = 0; i < fieldNames.length; i++) {
+    const field = fieldNames[i];
+    try {
+      const raw = obj[field];
+      if (raw !== null && raw !== undefined) {
+        const val = typeof raw === "object" && "value" in raw ? raw.value : raw;
+        if (val !== null && val !== undefined) {
+          const s = safeStr(val, maxLen);
+          if (s) return s;
+        }
+      }
+    } catch {
+      // Try next field.
+    }
+  }
+  return "";
+}
+
+export function parseHttpStatusLine(line: string): { status: string; message: string } {
+  if (!line) return { status: "", message: "" };
+  const match = /^HTTP\/\S+\s+(\d{3})(?:\s+(.*))?$/i.exec(line.trim());
+  if (!match) return { status: "", message: "" };
+  return {
+    status: match[1],
+    message: (match[2] ?? "").trim().slice(0, 64),
+  };
 }
 
 function javaBytesToUint8Array(
@@ -337,10 +626,42 @@ function attachOkHttpResponseArgs(
 ): void {
   if (response === null || response === undefined) return;
   try {
+    let statusCode = "";
     try {
-      args.status = safeStr(response.code(), 16);
+      const code = response.code();
+      if (code !== null && code !== undefined) {
+        statusCode = safeStr(code, 16);
+      }
     } catch {
-      // Obfuscated response.code().
+      try {
+        const fieldCode = response.code?.value;
+        if (fieldCode !== null && fieldCode !== undefined) {
+          statusCode = safeStr(fieldCode, 16);
+        }
+      } catch {
+        // Obfuscated response.code().
+      }
+    }
+    if (statusCode) {
+      args.status = statusCode;
+    }
+
+    try {
+      const msg = response.message();
+      const safeMsg = msg !== null && msg !== undefined ? safeStr(msg, 64).trim() : "";
+      if (safeMsg) {
+        args.status_message = safeMsg;
+      }
+    } catch {
+      try {
+        const fieldMsg = response.message?.value;
+        const safeMsg = fieldMsg !== null && fieldMsg !== undefined ? safeStr(fieldMsg, 64).trim() : "";
+        if (safeMsg) {
+          args.status_message = safeMsg;
+        }
+      } catch {
+        // Optional response.message().
+      }
     }
 
     let contentType = "";
@@ -433,9 +754,13 @@ function extractHucResponseHeaders(conn: any): {
   formatted: string;
   contentType: string;
   contentEncoding: string;
+  status: string;
+  statusMessage: string;
 } {
   let contentType = "";
   let contentEncoding = "";
+  let status = "";
+  let statusMessage = "";
   const lines: string[] = [];
   try {
     try {
@@ -464,7 +789,14 @@ function extractHucResponseHeaders(conn: any): {
           continue;
         }
         if (rawKey === null || rawKey === undefined) {
-          // Index 0 is the HTTP status line (null key); skip cleanly.
+          // Index 0 is the HTTP status line (e.g., "HTTP/1.1 200 OK"); parse status code without extra I/O.
+          if (!status && rawVal !== null && rawVal !== undefined) {
+            const parsed = parseHttpStatusLine(safeStr(rawVal, 128));
+            if (parsed.status) {
+              status = parsed.status;
+              statusMessage = parsed.message;
+            }
+          }
           continue;
         }
         const name = safeStr(rawKey, 128);
@@ -488,15 +820,19 @@ function extractHucResponseHeaders(conn: any): {
     formatted: lines.join("\n"),
     contentType,
     contentEncoding,
+    status,
+    statusMessage,
   };
 }
 
-function installHttpUrlConnectionHooks(captureBodies: boolean): void {
-  const JavaSystem = Java.use("java.lang.System");
+function installHttpUrlConnectionHooks(
+  captureBodies: boolean,
+  javaCtx: JavaNetworkContext
+): void {
   const hucStates = new Map<number, HucConnState>();
 
   const getOrCreateConnState = (conn: any): { id: number; state: HucConnState } => {
-    const id = Number(JavaSystem.identityHashCode(conn));
+    const id = javaCtx.identityHashCode(conn);
     let state = hucStates.get(id);
     if (!state) {
       if (hucStates.size >= MAX_TRACKED_HUC_CONNS) {
@@ -506,17 +842,23 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
         }
       }
       const info = extractUrlInfo(conn);
+      const now = Date.now();
+      const captured = javaCtx.captureJavaCallStack();
       state = {
         url: info.url,
         host: info.host,
         method: "",
-        startMs: Date.now(),
+        startMs: now,
+        reqTsMs: now,
+        callStack: captured.callStack,
+        threadName: captured.threadName,
         reqHeaders: [],
         reqContentType: "",
         reqChunks: [],
         reqCapturedBytes: 0,
         reqTotalBytes: 0,
         status: "",
+        statusMessage: "",
         resHeaders: "",
         resContentType: "",
         resContentEncoding: "",
@@ -545,7 +887,9 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
     if (state.host) args.host = state.host;
     if (state.method) args.method = state.method;
     if (state.status) args.status = state.status;
+    if (state.statusMessage) args.status_message = state.statusMessage;
     if (state.durationMs >= 0) args.duration_ms = String(state.durationMs);
+    attachCallStackArgs(args, state.callStack, state.threadName, state.reqTsMs);
     if (state.reqHeaders.length > 0) {
       args.request_headers = state.reqHeaders.join("\n");
     }
@@ -612,7 +956,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "void",
               argumentTypes: ["int"],
               implementation: function (b: number) {
-                const entry = teeOutMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeOutMap.get(javaCtx.identityHashCode(this));
                 if (entry) {
                   try {
                     const st = entry.connState;
@@ -635,7 +979,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "void",
               argumentTypes: ["[B"],
               implementation: function (buf: any) {
-                const entry = teeOutMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeOutMap.get(javaCtx.identityHashCode(this));
                 if (entry) {
                   try {
                     const len = buf ? Number(buf.length) : 0;
@@ -665,7 +1009,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "void",
               argumentTypes: ["[B", "int", "int"],
               implementation: function (buf: any, off: number, len: number) {
-                const entry = teeOutMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeOutMap.get(javaCtx.identityHashCode(this));
                 if (entry) {
                   try {
                     if (buf && len > 0) {
@@ -700,7 +1044,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             returnType: "void",
             argumentTypes: [],
             implementation: function () {
-              const entry = teeOutMap.get(Number(JavaSystem.identityHashCode(this)));
+              const entry = teeOutMap.get(javaCtx.identityHashCode(this));
               if (entry) {
                 entry.delegate.flush();
               }
@@ -710,7 +1054,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             returnType: "void",
             argumentTypes: [],
             implementation: function () {
-              const id = Number(JavaSystem.identityHashCode(this));
+              const id = javaCtx.identityHashCode(this);
               const entry = teeOutMap.get(id);
               teeOutMap.delete(id);
               if (entry) {
@@ -730,7 +1074,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "int",
               argumentTypes: [],
               implementation: function () {
-                const entry = teeInMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeInMap.get(javaCtx.identityHashCode(this));
                 if (!entry) return -1;
                 const b = entry.delegate.read.overload().call(entry.delegate);
                 try {
@@ -757,7 +1101,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "int",
               argumentTypes: ["[B"],
               implementation: function (buf: any) {
-                const entry = teeInMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeInMap.get(javaCtx.identityHashCode(this));
                 if (!entry) return -1;
                 const n = entry.delegate.read.overload("[B").call(entry.delegate, buf);
                 try {
@@ -788,7 +1132,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
               returnType: "int",
               argumentTypes: ["[B", "int", "int"],
               implementation: function (buf: any, off: number, len: number) {
-                const entry = teeInMap.get(Number(JavaSystem.identityHashCode(this)));
+                const entry = teeInMap.get(javaCtx.identityHashCode(this));
                 if (!entry) return -1;
                 const n = entry.delegate.read.overload("[B", "int", "int").call(
                   entry.delegate,
@@ -825,7 +1169,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             returnType: "int",
             argumentTypes: [],
             implementation: function () {
-              const entry = teeInMap.get(Number(JavaSystem.identityHashCode(this)));
+              const entry = teeInMap.get(javaCtx.identityHashCode(this));
               return entry ? entry.delegate.available() : 0;
             },
           },
@@ -833,7 +1177,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             returnType: "long",
             argumentTypes: ["long"],
             implementation: function (n: number) {
-              const entry = teeInMap.get(Number(JavaSystem.identityHashCode(this)));
+              const entry = teeInMap.get(javaCtx.identityHashCode(this));
               return entry ? entry.delegate.skip(n) : 0;
             },
           },
@@ -841,7 +1185,7 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             returnType: "void",
             argumentTypes: [],
             implementation: function () {
-              const id = Number(JavaSystem.identityHashCode(this));
+              const id = javaCtx.identityHashCode(this);
               const entry = teeInMap.get(id);
               teeInMap.delete(id);
               try {
@@ -877,10 +1221,13 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
       const openConnection = URL.openConnection.overload();
       openConnection.implementation = function () {
         try {
-          emitEvent("network", "URL.openConnection", {
+          const captured = javaCtx.captureJavaCallStack();
+          const args: Record<string, string> = {
             url: safeStr(this.toString(), 2048),
             host: safeStr(this.getHost(), 256),
-          });
+          };
+          attachCallStackArgs(args, captured.callStack, captured.threadName, Date.now());
+          emitEvent("network", "URL.openConnection", args);
         } catch {
           // Observe-only.
         }
@@ -897,11 +1244,14 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
       const openWithProxy = URL.openConnection.overload("java.net.Proxy");
       openWithProxy.implementation = function (proxy: unknown) {
         try {
-          emitEvent("network", "URL.openConnection", {
+          const captured = javaCtx.captureJavaCallStack();
+          const args: Record<string, string> = {
             url: safeStr(this.toString(), 2048),
             host: safeStr(this.getHost(), 256),
             proxy: safeStr(proxy, 128),
-          });
+          };
+          attachCallStackArgs(args, captured.callStack, captured.threadName, Date.now());
+          emitEvent("network", "URL.openConnection", args);
         } catch {
           // Observe-only.
         }
@@ -988,6 +1338,11 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
       const cls = Java.use(clsName);
       const getResponseCode = cls.getResponseCode.overload();
       getResponseCode.implementation = function () {
+        try {
+          getOrCreateConnState(this);
+        } catch {
+          // Observe-only.
+        }
         const code = getResponseCode.call(this);
         try {
           const info = extractUrlInfo(this);
@@ -999,6 +1354,18 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
           state.host = info.host || state.host;
           state.method = method || state.method;
           state.status = statusStr;
+          let statusMsg = hdrInfo.statusMessage;
+          if (!statusMsg) {
+            try {
+              const rawMsg = this.getResponseMessage();
+              if (rawMsg !== null && rawMsg !== undefined) {
+                statusMsg = safeStr(rawMsg, 64).trim();
+              }
+            } catch {
+              // Optional getResponseMessage().
+            }
+          }
+          state.statusMessage = statusMsg;
           state.resHeaders = hdrInfo.formatted;
           state.resContentType = hdrInfo.contentType;
           state.resContentEncoding = hdrInfo.contentEncoding;
@@ -1011,6 +1378,10 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
             status: statusStr,
             duration_ms: String(state.durationMs),
           };
+          attachCallStackArgs(eventArgs, state.callStack, state.threadName, state.reqTsMs);
+          if (statusMsg) {
+            eventArgs.status_message = statusMsg;
+          }
           if (state.reqHeaders.length > 0) {
             eventArgs.request_headers = state.reqHeaders.join("\n");
           }
@@ -1042,12 +1413,17 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
         try {
           const getOutputStream = cls.getOutputStream.overload();
           getOutputStream.implementation = function () {
+            try {
+              getOrCreateConnState(this);
+            } catch {
+              // Observe-only.
+            }
             const rawOut = getOutputStream.call(this);
             if (rawOut === null || rawOut === undefined) return rawOut;
             try {
               const { state } = getOrCreateConnState(this);
               const wrapped = TeeOutputStreamCls.$new();
-              const wrappedId = Number(JavaSystem.identityHashCode(wrapped));
+              const wrappedId = javaCtx.identityHashCode(wrapped);
               teeOutMap.set(wrappedId, { delegate: rawOut, connState: state });
               return wrapped;
             } catch {
@@ -1065,6 +1441,11 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
           try {
             const streamOverload = cls[streamMethod].overload();
             streamOverload.implementation = function () {
+              try {
+                getOrCreateConnState(this);
+              } catch {
+                // Observe-only.
+              }
               const rawIn = streamOverload.call(this);
               if (rawIn === null || rawIn === undefined) return rawIn;
               try {
@@ -1073,15 +1454,20 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
                   try {
                     state.method = safeStr(this.getRequestMethod(), 16);
                     const hdrInfo = extractHucResponseHeaders(this);
+                    if (hdrInfo.status) state.status = hdrInfo.status;
+                    if (hdrInfo.statusMessage) state.statusMessage = hdrInfo.statusMessage;
                     if (hdrInfo.formatted) state.resHeaders = hdrInfo.formatted;
                     if (hdrInfo.contentType) state.resContentType = hdrInfo.contentType;
                     if (hdrInfo.contentEncoding) state.resContentEncoding = hdrInfo.contentEncoding;
+                    if (state.durationMs < 0) {
+                      state.durationMs = Math.max(0, Date.now() - state.startMs);
+                    }
                   } catch {
                     // Best-effort metadata fill.
                   }
                 }
                 const wrapped = TeeInputStreamCls.$new();
-                const wrappedId = Number(JavaSystem.identityHashCode(wrapped));
+                const wrappedId = javaCtx.identityHashCode(wrapped);
                 teeInMap.set(wrappedId, { delegate: rawIn, connId: id, connState: state });
                 return wrapped;
               } catch {
@@ -1103,11 +1489,50 @@ function installHttpUrlConnectionHooks(captureBodies: boolean): void {
   }
 }
 
-function installOkHttpHooks(captureBodies: boolean): void {
+function installOkHttpHooks(
+  captureBodies: boolean,
+  javaCtx: JavaNetworkContext
+): void {
   const realCallCandidates = [
     "okhttp3.internal.connection.RealCall",
     "okhttp3.RealCall",
   ];
+
+  const enqueueStacks = new Map<number, StashedCallStack>();
+  registerTeardown(() => {
+    enqueueStacks.clear();
+  });
+
+  const stashEnqueueStack = (call: any): void => {
+    const id = javaCtx.identityHashCode(call);
+    if (enqueueStacks.size >= MAX_STASHED_ENQUEUE_STACKS && !enqueueStacks.has(id)) {
+      const oldestKey = enqueueStacks.keys().next().value;
+      if (oldestKey !== undefined) {
+        enqueueStacks.delete(oldestKey);
+      }
+    }
+    const captured = javaCtx.captureJavaCallStack();
+    enqueueStacks.set(id, {
+      callStack: captured.callStack,
+      threadName: captured.threadName,
+      reqTsMs: Date.now(),
+    });
+  };
+
+  const popOrCaptureCallStack = (call: any, fallbackTsMs: number): StashedCallStack => {
+    const id = javaCtx.identityHashCode(call);
+    const stashed = enqueueStacks.get(id);
+    if (stashed !== undefined) {
+      enqueueStacks.delete(id);
+      return stashed;
+    }
+    const captured = javaCtx.captureJavaCallStack();
+    return {
+      callStack: captured.callStack,
+      threadName: captured.threadName,
+      reqTsMs: fallbackTsMs,
+    };
+  };
 
   let hookedOkHttp = false;
 
@@ -1128,7 +1553,14 @@ function installOkHttpHooks(captureBodies: boolean): void {
           const chainOverload = RealCall[methodName].overload();
           chainOverload.implementation = function () {
             const startMs = Date.now();
+            const stackInfo = popOrCaptureCallStack(this, startMs);
             const reqArgs = extractOkHttpRequestArgs(this, captureBodies);
+            attachCallStackArgs(
+              reqArgs,
+              stackInfo.callStack,
+              stackInfo.threadName,
+              stackInfo.reqTsMs
+            );
             try {
               const response = chainOverload.call(this);
               try {
@@ -1161,6 +1593,25 @@ function installOkHttpHooks(captureBodies: boolean): void {
       }
 
       if (hookedUnified) {
+        // Stash originating caller thread stack on enqueue() without emitting a duplicate event.
+        try {
+          if (RealCall.enqueue) {
+            const enqueueStashOverload = RealCall.enqueue.overload("okhttp3.Callback");
+            enqueueStashOverload.implementation = function (callback: unknown) {
+              try {
+                stashEnqueueStack(this);
+              } catch {
+                // Observe-only.
+              }
+              return enqueueStashOverload.call(this, callback);
+            };
+            registerTeardown(() => {
+              enqueueStashOverload.implementation = null;
+            });
+          }
+        } catch {
+          // Optional enqueue(okhttp3.Callback) stashing; worker/sync capture still succeeds.
+        }
         hookedOkHttp = true;
         break;
       }
@@ -1171,7 +1622,14 @@ function installOkHttpHooks(captureBodies: boolean): void {
         const executeOverload = RealCall.execute.overload();
         executeOverload.implementation = function () {
           const startMs = Date.now();
+          const stackInfo = popOrCaptureCallStack(this, startMs);
           const reqArgs = extractOkHttpRequestArgs(this, captureBodies);
+          attachCallStackArgs(
+            reqArgs,
+            stackInfo.callStack,
+            stackInfo.threadName,
+            stackInfo.reqTsMs
+          );
           try {
             const response = executeOverload.call(this);
             try {
@@ -1205,7 +1663,14 @@ function installOkHttpHooks(captureBodies: boolean): void {
         const enqueueOverload = RealCall.enqueue.overload("okhttp3.Callback");
         enqueueOverload.implementation = function (callback: unknown) {
           try {
+            const captured = javaCtx.captureJavaCallStack();
             const reqArgs = extractOkHttpRequestArgs(this, captureBodies);
+            attachCallStackArgs(
+              reqArgs,
+              captured.callStack,
+              captured.threadName,
+              Date.now()
+            );
             emitEvent("network", "OkHttp.enqueue", reqArgs);
           } catch {
             // Observe-only.
@@ -1233,6 +1698,125 @@ function installOkHttpHooks(captureBodies: boolean): void {
     emitWarning(
       "OkHttp RealCall class unavailable (absent or obfuscated); OkHttp hooks skipped."
     );
+  }
+}
+
+function installCronetAndHttpEngineHooks(javaCtx: JavaNetworkContext): void {
+  // Target concrete builder implementations only (never abstract UrlRequest$Builder).
+  const concreteBuilders: Array<{ className: string; api: string }> = [
+    {
+      className: "org.chromium.net.impl.UrlRequestBuilderImpl",
+      api: "Cronet.request",
+    },
+    {
+      className: "android.net.http.UrlRequestBuilderImpl",
+      api: "HttpEngine.request",
+    },
+  ];
+
+  let hookedCronetBuilder = false;
+
+  for (const target of concreteBuilders) {
+    try {
+      const BuilderCls = Java.use(target.className);
+      if (!BuilderCls || !BuilderCls.build) continue;
+      const buildOverload = BuilderCls.build.overload();
+      buildOverload.implementation = function () {
+        try {
+          const captured = javaCtx.captureJavaCallStack();
+          const args: Record<string, string> = {};
+          const url = readJavaFieldOrGetter(
+            this,
+            ["getUrl"],
+            ["mUrl", "url"],
+            2048
+          );
+          if (url) {
+            args.url = url;
+            const host = extractHostFromUrlString(url);
+            if (host) args.host = host;
+          }
+          const method = readJavaFieldOrGetter(
+            this,
+            ["getHttpMethod", "getMethod"],
+            ["mMethod", "mHttpMethod", "method"],
+            32
+          );
+          if (method) {
+            args.method = method;
+          }
+          attachCallStackArgs(
+            args,
+            captured.callStack,
+            captured.threadName,
+            Date.now()
+          );
+          emitEvent("network", target.api, args);
+        } catch {
+          // Observe-only.
+        }
+        return buildOverload.call(this);
+      };
+      registerTeardown(() => {
+        buildOverload.implementation = null;
+      });
+      if (target.api === "Cronet.request") {
+        hookedCronetBuilder = true;
+      }
+    } catch {
+      // Silent no-op when Cronet / HttpEngine concrete builder is absent.
+    }
+  }
+
+  // Fallback for Cronet runtimes without UrlRequestBuilderImpl: concrete engine classes.
+  if (!hookedCronetBuilder) {
+    const concreteCronetEngines = [
+      "org.chromium.net.impl.CronetUrlRequestContext",
+      "org.chromium.net.impl.JavaCronetEngine",
+    ];
+    for (const engineClsName of concreteCronetEngines) {
+      try {
+        const EngineCls = Java.use(engineClsName);
+        if (!EngineCls || !EngineCls.newUrlRequestBuilder) continue;
+        const newBuilderOverload = EngineCls.newUrlRequestBuilder.overload(
+          "java.lang.String",
+          "org.chromium.net.UrlRequest$Callback",
+          "java.util.concurrent.Executor"
+        );
+        newBuilderOverload.implementation = function (
+          url: string,
+          callback: unknown,
+          executor: unknown
+        ) {
+          try {
+            const captured = javaCtx.captureJavaCallStack();
+            const safeUrl = safeStr(url, 2048);
+            const args: Record<string, string> = {};
+            if (safeUrl) {
+              args.url = safeUrl;
+              const host = extractHostFromUrlString(safeUrl);
+              if (host) args.host = host;
+            }
+            attachCallStackArgs(
+              args,
+              captured.callStack,
+              captured.threadName,
+              Date.now()
+            );
+            emitEvent("network", "Cronet.request", args);
+          } catch {
+            // Observe-only.
+          }
+          return newBuilderOverload.call(this, url, callback, executor);
+        };
+        registerTeardown(() => {
+          newBuilderOverload.implementation = null;
+        });
+        break;
+      } catch {
+        // Silent no-op when concrete Cronet engine class is absent.
+      }
+    }
   }
 }
 
@@ -1278,8 +1862,10 @@ function isLoopbackHost(host: string): boolean {
 }
 
 export function installNetworkJavaHooks(captureNetworkBodies: boolean = true): void {
-  installHttpUrlConnectionHooks(captureNetworkBodies);
-  installOkHttpHooks(captureNetworkBodies);
+  const javaCtx = createJavaNetworkContext();
+  installHttpUrlConnectionHooks(captureNetworkBodies, javaCtx);
+  installOkHttpHooks(captureNetworkBodies, javaCtx);
+  installCronetAndHttpEngineHooks(javaCtx);
 }
 
 export function installNetworkNativeHooks(): void {

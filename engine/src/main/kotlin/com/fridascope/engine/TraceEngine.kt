@@ -4,6 +4,7 @@ import com.fridascope.engine.aggregation.EventAggregator
 import com.fridascope.engine.codeshare.CachedCodeShareScript
 import com.fridascope.engine.detection.DetectionObserver
 import com.fridascope.engine.hooks.HookAssetLoader
+import com.fridascope.engine.hooks.ScriptSourceMap
 import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
 import com.fridascope.engine.model.AttachMode
@@ -20,6 +21,10 @@ import com.fridascope.engine.persistence.PayloadLimits
 import com.fridascope.engine.persistence.PayloadStore
 import com.fridascope.engine.persistence.SessionStore
 import com.fridascope.engine.persistence.StoredPayload
+import com.fridascope.engine.proxy.HookHttpCallRecord
+import com.fridascope.engine.proxy.HttpWireCodec
+import com.fridascope.engine.proxy.NetworkTraceCorrelator
+import com.fridascope.engine.proxy.ProxyHttpExchange
 import com.fridascope.engine.text.EngineLogger
 import com.fridascope.engine.text.TextBounds
 import com.fridascope.engine.transport.ActiveTransportSession
@@ -70,6 +75,7 @@ class TraceEngine(
             captureNetworkBodies = captureNetworkBodies,
         )
     },
+    private val correlatorClockMs: () -> Long = System::currentTimeMillis,
 ) {
     companion object {
         const val DEFAULT_FRIDA_ADDRESS = "127.0.0.1:27042"
@@ -85,6 +91,7 @@ class TraceEngine(
 
     private val aggregator = EventAggregator(maxUniqueRows = maxUniqueRows)
     private val detections = DetectionObserver()
+    private val networkCorrelator = NetworkTraceCorrelator(clockMs = correlatorClockMs)
     private val lock = Any()
     private val persistLock = Any()
 
@@ -102,6 +109,7 @@ class TraceEngine(
     private var currentAvoidRootDetection: Boolean = false
     private var currentCaptureNetworkBodies: Boolean = true
     private var currentCodeShareSlugs: List<String> = emptyList()
+    private var currentScriptSourceMap: ScriptSourceMap = ScriptSourceMap.EMPTY
     private var startedAtNanos: Long = 0L
     private var dirtyVersion: Long = 0L
     private var lastFlushedVersion: Long = -1L
@@ -205,6 +213,7 @@ class TraceEngine(
             lastPersistedSessionPath = null
             aggregator.clear()
             detections.clear()
+            networkCorrelator.clear()
 
             _state.value = EngineSnapshot(
                 status = TraceStatus.CONNECTING,
@@ -222,11 +231,13 @@ class TraceEngine(
             val baseScript = scriptLoader?.invoke(effectiveProfiles)
                 ?: scriptLoaderWithOptions?.invoke(effectiveProfiles, avoidRootDetection)
                 ?: scriptLoaderWithFullOptions(effectiveProfiles, avoidRootDetection, captureNetworkBodies)
-            val scriptSource = if (codeShareScripts.isEmpty()) {
-                baseScript
-            } else {
-                baseScript + HookAssetLoader.buildCodeShareAppendix(codeShareScripts)
+            val composed = HookAssetLoader.composeWithCodeShare(baseScript, codeShareScripts)
+            synchronized(lock) {
+                if (currentSessionId == sessionId) {
+                    currentScriptSourceMap = composed.sourceMap
+                }
             }
+            val scriptSource = composed.source
             val callback = object : NativeSessionCallback {
                 override fun onScriptMessage(messageJson: String) {
                     handleFridaMessage(sessionId, messageJson)
@@ -266,7 +277,17 @@ class TraceEngine(
             }
             sessionId
         }.onFailure { err ->
-            val safeErr = TextBounds.truncate(err.message ?: err.javaClass.simpleName, 256)
+            val rawErr = err.message ?: err.javaClass.simpleName
+            val attribution = synchronized(lock) {
+                currentScriptSourceMap.resolve(description = rawErr)
+            }
+            val attributedErr = if (attribution.isCodeShare || attribution.localLine != null) {
+                val lineSuffix = attribution.localLine?.let { " (line $it)" }.orEmpty()
+                "${attribution.scriptName}$lineSuffix: $rawErr"
+            } else {
+                rawErr
+            }
+            val safeErr = TextBounds.truncate(attributedErr, maxLength = 256)
             val executorToStop: ScheduledExecutorService?
             synchronized(lock) {
                 executorToStop = if (currentSessionId == sessionId) {
@@ -276,7 +297,14 @@ class TraceEngine(
                         currentStoppedAt = nowIsoProvider()
                     }
                     detections.recordStartError(elapsedSeconds(), safeErr)
-                    logger.error(TAG, "Start trace failed for $trimmedPkg", err)
+                    if (attribution.isCodeShare) {
+                        detections.recordScriptError(
+                            timestampSeconds = elapsedSeconds(),
+                            description = safeErr,
+                            scriptName = attribution.scriptName,
+                        )
+                    }
+                    logger.error(TAG, "Start trace failed for $trimmedPkg: $safeErr", err)
                     publishSnapshot(TraceStatus.ERROR, pid = null, error = safeErr)
                     exec
                 } else {
@@ -294,6 +322,7 @@ class TraceEngine(
         closeSessionSafely(toClose)
 
         val finalPair: Pair<String, SessionReport>? = synchronized(lock) {
+            networkCorrelator.clear()
             val sid = currentSessionId ?: return null
             if (currentStoppedAt == null) {
                 currentStoppedAt = nowIsoProvider()
@@ -318,6 +347,156 @@ class TraceEngine(
 
     fun currentReport(): SessionReport? = synchronized(lock) {
         buildReportLocked()
+    }
+
+    /**
+     * Ingests a completed HTTP/HTTPS exchange captured by [com.fridascope.engine.proxy.LocalHttpProxy]
+     * into the active tracing session and correlates it with Frida HTTP hook call stacks.
+     */
+    fun ingestProxyExchange(exchange: ProxyHttpExchange): TraceEvent? = synchronized(lock) {
+        val sessionId = currentSessionId ?: return@synchronized null
+        if (currentStoppedAt != null) return@synchronized null
+
+        val rawArgs = LinkedHashMap<String, String>(24)
+        rawArgs["source"] = "proxy"
+        rawArgs["proxy_exchange_id"] = exchange.exchangeId
+        rawArgs["scheme"] = exchange.scheme
+        rawArgs["method"] = exchange.method
+        rawArgs["url"] = exchange.url
+        rawArgs["host"] = exchange.host
+        rawArgs["port"] = exchange.port.toString()
+        rawArgs["status"] = exchange.statusCode.toString()
+        if (exchange.statusMessage.isNotBlank()) {
+            rawArgs["status_message"] = exchange.statusMessage
+        }
+        rawArgs["duration_ms"] = exchange.durationMs.coerceAtLeast(0L).toString()
+
+        val reqHeadersStr = HttpWireCodec.formatHeadersBlock(exchange.requestHeaders)
+        if (reqHeadersStr.isNotEmpty()) {
+            rawArgs["request_headers"] = reqHeadersStr
+        }
+        val resHeadersStr = HttpWireCodec.formatHeadersBlock(exchange.responseHeaders)
+        if (resHeadersStr.isNotEmpty()) {
+            rawArgs["response_headers"] = resHeadersStr
+        }
+        if (exchange.requestContentType.isNotBlank()) {
+            rawArgs["request_content_type"] = exchange.requestContentType
+        }
+        if (exchange.responseContentType.isNotBlank()) {
+            rawArgs["response_content_type"] = exchange.responseContentType
+        }
+        rawArgs["request_body_bytes"] = exchange.requestBodyBytes.coerceAtLeast(0L).toString()
+        rawArgs["response_body_bytes"] = exchange.responseBodyBytes.coerceAtLeast(0L).toString()
+        if (!exchange.error.isNullOrBlank()) {
+            rawArgs["error"] = exchange.error
+        }
+
+        if (currentCaptureNetworkBodies) {
+            attachProxyBodyArgsLocked(
+                sessionId = sessionId,
+                exchangeId = exchange.exchangeId,
+                direction = "request",
+                capturedBytes = exchange.requestBodyCaptured,
+                totalBytes = exchange.requestBodyBytes,
+                contentEncoding = HttpWireCodec.firstHeader(exchange.requestHeaders, "Content-Encoding").orEmpty(),
+                contentType = exchange.requestContentType,
+                outArgs = rawArgs,
+            )
+            attachProxyBodyArgsLocked(
+                sessionId = sessionId,
+                exchangeId = exchange.exchangeId,
+                direction = "response",
+                capturedBytes = exchange.responseBodyCaptured,
+                totalBytes = exchange.responseBodyBytes,
+                contentEncoding = HttpWireCodec.firstHeader(exchange.responseHeaders, "Content-Encoding").orEmpty(),
+                contentType = exchange.responseContentType,
+                outArgs = rawArgs,
+            )
+        }
+
+        val correlated = networkCorrelator.correlateProxyExchange(exchange)
+        if (correlated != null) {
+            rawArgs["call_stack"] = correlated.callStack
+            if (correlated.callerApi.isNotBlank()) {
+                rawArgs["caller_api"] = correlated.callerApi
+            }
+            if (correlated.threadName.isNotBlank()) {
+                rawArgs["thread_name"] = correlated.threadName
+            }
+            rawArgs["correlation_confidence"] = correlated.confidence
+        }
+
+        val boundedArgs = TextBounds.boundArgs(rawArgs)
+        val api = if (exchange.scheme.equals("https", ignoreCase = true)) {
+            "Proxy.https"
+        } else {
+            "Proxy.http"
+        }
+        aggregator.record(
+            timestampSeconds = elapsedSeconds(),
+            category = "network",
+            api = api,
+            args = boundedArgs,
+        )
+        dirtyVersion += 1L
+        publishSnapshot(_state.value.status, pid = activeSession?.pid, error = _state.value.lastError)
+        aggregator.events().lastOrNull { it.args["proxy_exchange_id"] == exchange.exchangeId }
+    }
+
+    private fun attachProxyBodyArgsLocked(
+        sessionId: String,
+        exchangeId: String,
+        direction: String,
+        capturedBytes: ByteArray,
+        totalBytes: Long,
+        contentEncoding: String,
+        contentType: String,
+        outArgs: MutableMap<String, String>,
+    ) {
+        if (capturedBytes.isEmpty()) return
+        val decoded = HttpWireCodec.decodeCapturedBodyText(
+            capturedBytes = capturedBytes,
+            contentEncoding = contentEncoding,
+            contentType = contentType,
+            totalBytes = totalBytes,
+        )
+        if (decoded.text.isEmpty()) return
+
+        val bodyKey = "${direction}_body"
+        val idKey = "${direction}_body_id"
+        val truncatedKey = "${direction}_body_truncated"
+
+        val exceedsInline = decoded.text.length > PayloadLimits.INLINE_PREVIEW_MAX_CHARS
+        val streamTruncated = totalBytes > capturedBytes.size.toLong()
+
+        if (exceedsInline) {
+            val sanitizedExId = exchangeId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(54)
+            val prefix = if (direction == "request") "pxreq_" else "pxres_"
+            val bodyId = "$prefix$sanitizedExId"
+            val store = payloadStore
+            if (store != null && PayloadLimits.VALID_ID_REGEX.matches(bodyId)) {
+                val saved = runCatching {
+                    store.saveBody(
+                        sessionId = sessionId,
+                        bodyId = bodyId,
+                        direction = direction,
+                        contentType = contentType,
+                        originalBytes = totalBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        bodyText = TextBounds.truncate(decoded.text, PayloadLimits.FULL_BODY_MAX_CHARS),
+                    )
+                }.getOrDefault(false)
+                if (saved) {
+                    outArgs[idKey] = bodyId
+                }
+            }
+            outArgs[bodyKey] = TextBounds.truncate(decoded.text, PayloadLimits.INLINE_PREVIEW_MAX_CHARS)
+            outArgs[truncatedKey] = "true"
+        } else {
+            outArgs[bodyKey] = decoded.text
+            if (streamTruncated) {
+                outArgs[truncatedKey] = "true"
+            }
+        }
     }
 
     fun exportReportJson(includeFullBodies: Boolean = false): String? {
@@ -526,16 +705,40 @@ class TraceEngine(
                     "error" -> {
                         val desc = root["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                         val stack = root["stack"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val lineNumber = root["lineNumber"]?.jsonPrimitive?.intOrNull
+                            ?: root["lineNumber"]?.jsonPrimitive?.doubleOrNull?.toInt()
+                        val attribution = currentScriptSourceMap.resolve(
+                            lineNumber = lineNumber,
+                            stack = stack,
+                            description = desc,
+                        )
+                        val linePrefix = attribution.localLine?.let { "line $it: " }.orEmpty()
                         val combined = when {
-                            desc.isNotEmpty() && stack.isNotEmpty() && !stack.contains(desc) -> "$desc | $stack"
-                            stack.isNotEmpty() -> stack
-                            desc.isNotEmpty() -> desc
-                            else -> "Frida script runtime error"
+                            desc.isNotEmpty() && stack.isNotEmpty() && !stack.contains(desc) -> "$linePrefix$desc | $stack"
+                            stack.isNotEmpty() -> "$linePrefix$stack"
+                            desc.isNotEmpty() -> "$linePrefix$desc"
+                            else -> "${linePrefix}Frida script runtime error"
                         }
                         val safeDetail = TextBounds.truncate(combined, maxLength = 256)
-                        detections.recordScriptError(elapsedSeconds(), safeDetail)
+                        detections.recordScriptError(
+                            timestampSeconds = elapsedSeconds(),
+                            description = safeDetail,
+                            scriptName = attribution.scriptName,
+                        )
+                        if (attribution.isCodeShare && attribution.codeShareSlug != null) {
+                            val errArgs = LinkedHashMap<String, String>()
+                            errArgs["script"] = attribution.codeShareSlug
+                            attribution.localLine?.let { errArgs["line"] = it.toString() }
+                            errArgs["error"] = TextBounds.truncate(desc.ifEmpty { safeDetail }, maxLength = 512)
+                            aggregator.record(
+                                timestampSeconds = elapsedSeconds(),
+                                category = "codeshare",
+                                api = "CodeShare.error",
+                                args = TextBounds.boundArgs(errArgs),
+                            )
+                        }
                         dirtyVersion += 1L
-                        logger.warn(TAG, "Frida script error: $safeDetail")
+                        logger.warn(TAG, "Frida script error [${attribution.scriptName}]: $safeDetail")
                     }
                     "log" -> {
                         val payloadEl = root["payload"]
@@ -606,6 +809,30 @@ class TraceEngine(
                 detections.recordProbe(elapsedSeconds(), detKind, signal, detail)
                 dirtyVersion += 1L
             }
+            "script_error" -> {
+                val scriptSlug = obj["script"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val detail = obj["detail"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val stack = obj["stack"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val scriptLabel = if (scriptSlug.isNotEmpty()) {
+                    "CodeShare: $scriptSlug"
+                } else {
+                    "frida-script-error"
+                }
+                val combined = when {
+                    detail.isNotEmpty() && stack.isNotEmpty() && !stack.contains(detail) -> "$detail | $stack"
+                    stack.isNotEmpty() -> stack
+                    detail.isNotEmpty() -> detail
+                    else -> "CodeShare script error"
+                }
+                val safeDetail = TextBounds.truncate(combined, maxLength = 256)
+                detections.recordScriptError(
+                    timestampSeconds = elapsedSeconds(),
+                    description = safeDetail,
+                    scriptName = scriptLabel,
+                )
+                dirtyVersion += 1L
+                logger.warn(TAG, "Frida script error [$scriptLabel]: $safeDetail")
+            }
             "warning" -> {
                 val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "hook warning"
                 logger.warn(TAG, "hook warning: $msg")
@@ -673,11 +900,57 @@ class TraceEngine(
             ?.takeIf { it.isFinite() && it >= 0.0 }
             ?: elapsedSeconds()
 
+        var effectiveArgs = boundedArgs
+        if (category == "network" && !boundedArgs["call_stack"].isNullOrBlank()) {
+            val hookUrl = boundedArgs["url"].orEmpty()
+            val hookHost = boundedArgs["host"].orEmpty().ifBlank {
+                NetworkTraceCorrelator.extractHostAndPath(NetworkTraceCorrelator.normalizeUrl(hookUrl)).first
+            }
+            val hookMethod = boundedArgs["method"].orEmpty()
+            val reqTsMs = boundedArgs["req_ts_ms"]?.toLongOrNull() ?: correlatorClockMs()
+            val hookRecord = HookHttpCallRecord(
+                api = api,
+                url = hookUrl,
+                host = hookHost,
+                method = hookMethod,
+                callStack = boundedArgs["call_stack"].orEmpty(),
+                threadName = boundedArgs["thread_name"].orEmpty(),
+                timestampMs = reqTsMs,
+                correlationId = boundedArgs["correlation_id"],
+            )
+            val retroactive = networkCorrelator.recordHookCall(hookRecord)
+            if (retroactive != null) {
+                val enrichMap = LinkedHashMap<String, String>(4)
+                enrichMap["call_stack"] = retroactive.match.callStack
+                if (retroactive.match.callerApi.isNotBlank()) {
+                    enrichMap["caller_api"] = retroactive.match.callerApi
+                }
+                if (retroactive.match.threadName.isNotBlank()) {
+                    enrichMap["thread_name"] = retroactive.match.threadName
+                }
+                enrichMap["correlation_confidence"] = retroactive.match.confidence
+                aggregator.updateEventArgs(retroactive.exchangeId, enrichMap)
+
+                // If the hook event itself lacked a status code, enrich it with the correlated proxy status.
+                if (boundedArgs["status"].isNullOrBlank() && retroactive.statusCode > 0) {
+                    val enrichedHookArgs = LinkedHashMap(boundedArgs)
+                    enrichedHookArgs["status"] = retroactive.statusCode.toString()
+                    if (retroactive.statusMessage.isNotBlank() && enrichedHookArgs["status_message"].isNullOrBlank()) {
+                        enrichedHookArgs["status_message"] = TextBounds.truncate(
+                            retroactive.statusMessage,
+                            TextBounds.DEFAULT_MAX_ARG_LENGTH,
+                        )
+                    }
+                    effectiveArgs = enrichedHookArgs
+                }
+            }
+        }
+
         aggregator.record(
             timestampSeconds = roundMillis(eventTime),
             category = category,
             api = api,
-            args = boundedArgs,
+            args = effectiveArgs,
         )
     }
 

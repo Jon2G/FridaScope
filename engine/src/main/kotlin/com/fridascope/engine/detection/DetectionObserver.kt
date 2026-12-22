@@ -52,12 +52,16 @@ class DetectionObserver(
     }
 
     @Synchronized
-    fun recordScriptError(timestampSeconds: Double, description: String) {
+    fun recordScriptError(
+        timestampSeconds: Double,
+        description: String,
+        scriptName: String = "frida-script-error",
+    ) {
         addRecord(
             DetectionRecord(
                 t = timestampSeconds,
                 kind = "script-error",
-                signal = "frida-script-error",
+                signal = TextBounds.truncate(scriptName.ifBlank { "frida-script-error" }, maxLength = 128),
                 detail = TextBounds.truncate(description, maxLength = 256),
             ),
             critical = true,

@@ -73,6 +73,92 @@ class EventAggregator(
         recordHostBounded(boundedArgs)
     }
 
+    /**
+     * Retroactively updates the args of the latest event matching [predicate].
+     *
+     * Re-keys the aggregation map by removing the old [EventKey], adjusting [totalArgBytes],
+     * enforcing [maxTotalArgBytes], merging counts if a key collision occurs, and refreshing
+     * [observedHosts].
+     */
+    @Synchronized
+    fun updateEventArgs(
+        predicate: (TraceEvent) -> Boolean,
+        transformArgs: (Map<String, String>) -> Map<String, String>,
+    ): TraceEvent? {
+        var matchedKey: EventKey? = null
+        var matchedEvent: TraceEvent? = null
+        for ((k, v) in entries) {
+            if (predicate(v)) {
+                matchedKey = k
+                matchedEvent = v
+            }
+        }
+        val oldKey = matchedKey ?: return null
+        val oldEvent = matchedEvent ?: return null
+
+        val rawUpdatedArgs = transformArgs(oldEvent.args)
+        if (rawUpdatedArgs == oldEvent.args) {
+            return oldEvent
+        }
+
+        val oldSize = estimateArgBytes(oldEvent.args)
+        val rawNewSize = estimateArgBytes(rawUpdatedArgs)
+        val baseBytesWithoutOld = (totalArgBytes - oldSize).coerceAtLeast(0L)
+        val boundedUpdatedArgs = if (baseBytesWithoutOld + rawNewSize > maxTotalArgBytes) {
+            trimLargeBodies(rawUpdatedArgs)
+        } else {
+            rawUpdatedArgs
+        }
+
+        val newKey = EventKey(oldEvent.category, oldEvent.api, boundedUpdatedArgs)
+        if (newKey == oldKey) {
+            return oldEvent
+        }
+
+        entries.remove(oldKey)
+        totalArgBytes = baseBytesWithoutOld
+
+        val existingCollision = entries[newKey]
+        val finalEvent = if (existingCollision != null) {
+            val merged = existingCollision.copy(count = existingCollision.count + oldEvent.count)
+            entries[newKey] = merged
+            merged
+        } else {
+            val updated = oldEvent.copy(args = boundedUpdatedArgs)
+            entries[newKey] = updated
+            totalArgBytes += estimateArgBytes(boundedUpdatedArgs)
+            updated
+        }
+
+        recordHostBounded(boundedUpdatedArgs)
+        return finalEvent
+    }
+
+    /**
+     * Convenience helper that enriches the event carrying `proxy_exchange_id == eventId`
+     * with [additionalArgs] (bounded via [TextBounds.boundArgs]).
+     */
+    @Synchronized
+    fun updateEventArgs(
+        eventId: String,
+        additionalArgs: Map<String, String>,
+    ): Boolean {
+        if (eventId.isBlank() || additionalArgs.isEmpty()) return false
+        val boundedAdditions = TextBounds.boundArgs(additionalArgs)
+        return updateEventArgs(
+            predicate = { it.args["proxy_exchange_id"] == eventId },
+            transformArgs = { existing ->
+                val merged = LinkedHashMap<String, String>(existing.size + boundedAdditions.size)
+                merged.putAll(existing)
+                merged.putAll(boundedAdditions)
+                merged
+            },
+        ) != null
+    }
+
+    @Synchronized
+    fun currentTotalArgBytes(): Long = totalArgBytes
+
     @Synchronized
     fun events(): List<TraceEvent> = entries.values.toList()
 

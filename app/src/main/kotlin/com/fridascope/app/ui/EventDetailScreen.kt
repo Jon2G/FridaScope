@@ -59,9 +59,13 @@ import com.fridascope.app.decodePosixOpenFlags
 import com.fridascope.app.extractRequestHeaders
 import com.fridascope.app.formatByteCount
 import com.fridascope.app.formatEventAsJson
+import com.fridascope.app.hasCallStack
+import com.fridascope.app.isProxyCapturedEvent
+import com.fridascope.app.parseCallStackFrames
 import com.fridascope.app.parseHeaderLines
 import com.fridascope.app.parseIntentExtras
 import com.fridascope.app.parseQueryParams
+import com.fridascope.app.resolveNetworkCaptureSource
 import com.fridascope.app.tabsForCategory
 import com.fridascope.app.tryPrettyFormatJson
 import com.fridascope.engine.model.TraceEvent
@@ -288,6 +292,7 @@ fun EventDetailScreen(
                     EventDetailTab.RESPONSE -> NetworkPayloadTab(
                         title = "Response",
                         statusCode = event.args["status"],
+                        statusMessage = event.args["status_message"],
                         headers = parseHeaderLines(event.args["response_headers"]),
                         bodyPreview = event.args["response_body"],
                         fullBody = fullResponseBody,
@@ -367,25 +372,51 @@ private fun NetworkOverviewContent(
     val args = event.args
     val method = args["method"].orEmpty()
     val status = args["status"].orEmpty()
+    val statusMessage = args["status_message"].orEmpty()
     val url = args["url"].orEmpty()
     val host = args["host"].orEmpty()
     val durationMs = args["duration_ms"].orEmpty()
     val error = args["error"].orEmpty()
     val reqSize = formatByteCount(args["request_body_bytes"])
     val resSize = formatByteCount(args["response_body_bytes"])
+    val isProxy = isProxyCapturedEvent(event)
+    val rawCallStack = args["call_stack"] ?: args["stack_trace"]
+    val callStackFrames = remember(rawCallStack) { parseCallStackFrames(rawCallStack) }
+    val hasStack = hasCallStack(event)
+    val threadName = args["thread_name"].orEmpty()
+    val callerApi = args["caller_api"].orEmpty()
+    val correlationConfidence = args["correlation_confidence"].orEmpty()
+    val statusDisplay = buildString {
+        if (status.isNotEmpty()) {
+            append("HTTP ")
+            append(status)
+            if (statusMessage.isNotEmpty()) {
+                append(' ')
+                append(statusMessage)
+            }
+        }
+    }
 
-    // Status + Method pill strip
-    if (method.isNotEmpty() || status.isNotEmpty() || durationMs.isNotEmpty() || reqSize != null || resSize != null) {
+    // Status + Method + Source/Stack pill strip
+    if (method.isNotEmpty() || status.isNotEmpty() || durationMs.isNotEmpty() ||
+        reqSize != null || resSize != null || isProxy || hasStack
+    ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (isProxy) {
+                BadgeChip(text = "PROXY", color = FridaColors.Primary)
+            }
+            if (hasStack) {
+                BadgeChip(text = "STACK", color = Color(0xFFCE93D8))
+            }
             if (method.isNotEmpty()) {
                 BadgeChip(text = method, color = FridaColors.Secondary)
             }
-            if (status.isNotEmpty()) {
-                BadgeChip(text = "HTTP $status", color = httpStatusColor(status))
+            if (statusDisplay.isNotEmpty()) {
+                BadgeChip(text = statusDisplay, color = httpStatusColor(status))
             }
             if (durationMs.isNotEmpty()) {
                 BadgeChip(text = "${durationMs} ms", color = FridaColors.TextMuted)
@@ -435,6 +466,11 @@ private fun NetworkOverviewContent(
 
     val summaryRows = buildList {
         add("API" to event.api)
+        add("Source" to resolveNetworkCaptureSource(event))
+        args["scheme"]?.takeIf { it.isNotEmpty() }?.let { add("Scheme" to it.uppercase(Locale.US)) }
+        if (status.isNotEmpty()) {
+            add("HTTP Status" to if (statusMessage.isNotEmpty()) "$status $statusMessage" else status)
+        }
         if (host.isNotEmpty()) add("Host" to host)
         args["family"]?.takeIf { it.isNotEmpty() }?.let { add("Address Family" to it) }
         args["port"]?.takeIf { it.isNotEmpty() }?.let { add("Port" to it) }
@@ -445,6 +481,51 @@ private fun NetworkOverviewContent(
         args["response_content_type"]?.takeIf { it.isNotEmpty() }?.let { add("Response Content-Type" to it) }
     }
     KeyValueSectionCard(title = "Connection & Summary", rows = summaryRows, emptyText = "No summary metadata.")
+
+    if (callStackFrames.isNotEmpty()) {
+        val stackCopyText = remember(callStackFrames) { callStackFrames.joinToString("\n") }
+        SectionSurface(
+            title = "Call Stack Trace (${callStackFrames.size} frames)",
+            actionLabel = "Copy Stack",
+            onAction = { onCopy("call stack", stackCopyText) },
+        ) {
+            if (threadName.isNotEmpty() || callerApi.isNotEmpty() || correlationConfidence.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (threadName.isNotEmpty()) {
+                        BadgeChip(text = "thread: $threadName", color = FridaColors.Secondary)
+                    }
+                    if (callerApi.isNotEmpty()) {
+                        BadgeChip(text = "hook: $callerApi", color = FridaColors.Primary)
+                    }
+                    if (correlationConfidence.isNotEmpty()) {
+                        BadgeChip(text = "match: $correlationConfidence", color = Color(0xFFCE93D8))
+                    }
+                }
+            }
+            SelectionContainer {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FridaColors.Background, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    callStackFrames.forEachIndexed { idx, frame ->
+                        Text(
+                            text = String.format(Locale.US, "#%02d %s", idx, frame),
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (idx == 0) FridaColors.Primary else FridaColors.TextPrimary,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     val queryParams = remember(url) { parseQueryParams(url) }
     if (queryParams.isNotEmpty()) {
@@ -460,6 +541,7 @@ private fun NetworkOverviewContent(
 private fun NetworkPayloadTab(
     title: String,
     statusCode: String? = null,
+    statusMessage: String? = null,
     headers: List<Pair<String, String>>,
     bodyPreview: String?,
     fullBody: String?,
@@ -479,6 +561,11 @@ private fun NetworkPayloadTab(
     var showPretty by remember(activeBody) { mutableStateOf(prettyFormatted != null) }
 
     if (!statusCode.isNullOrBlank()) {
+        val statusText = if (!statusMessage.isNullOrBlank()) {
+            "HTTP $statusCode $statusMessage"
+        } else {
+            "HTTP $statusCode"
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -488,7 +575,7 @@ private fun NetworkPayloadTab(
                 style = MaterialTheme.typography.labelMedium,
                 color = FridaColors.TextMuted,
             )
-            BadgeChip(text = "HTTP $statusCode", color = httpStatusColor(statusCode))
+            BadgeChip(text = statusText, color = httpStatusColor(statusCode))
         }
     }
 

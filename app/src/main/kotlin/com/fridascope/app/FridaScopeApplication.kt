@@ -2,18 +2,25 @@ package com.fridascope.app
 
 import android.app.Application
 import android.util.Log
+import com.fridascope.app.ssl.AndroidProxySettingsController
+import com.fridascope.app.ssl.RootShellRunner
+import com.fridascope.app.ssl.SslCertInstallManager
+import com.fridascope.app.ssl.SuRootShellRunner
 import com.fridascope.app.storage.SqlitePayloadStore
 import com.fridascope.engine.TraceEngine
 import com.fridascope.engine.codeshare.CodeShareClient
 import com.fridascope.engine.codeshare.CodeShareStore
 import com.fridascope.engine.persistence.SessionStore
+import com.fridascope.engine.proxy.LocalHttpProxy
+import com.fridascope.engine.ssl.LocalCaStore
 import com.fridascope.engine.text.EngineLogger
 import java.io.File
 
 /**
- * Application-scoped holder for the singleton [TraceEngine] so live standalone
- * traces survive activity backgrounding, configuration changes, screen lock/Doze,
- * and notification Stop actions cleanly.
+ * Application-scoped holder for the singleton [TraceEngine] and local SSL/proxy
+ * services so live standalone traces and local inspection proxy sessions survive
+ * activity backgrounding, configuration changes, screen lock/Doze, and
+ * notification Stop actions cleanly.
  */
 class FridaScopeApplication : Application() {
     val logger: EngineLogger = EngineLogger { level, tag, message ->
@@ -45,6 +52,22 @@ class FridaScopeApplication : Application() {
         CodeShareClient()
     }
 
+    val localCaStore: LocalCaStore by lazy {
+        LocalCaStore(File(filesDir, "ssl"))
+    }
+
+    val rootShellRunner: RootShellRunner by lazy {
+        SuRootShellRunner()
+    }
+
+    val sslCertInstallManager: SslCertInstallManager by lazy {
+        SslCertInstallManager(rootShell = rootShellRunner)
+    }
+
+    val proxySettingsController: AndroidProxySettingsController by lazy {
+        AndroidProxySettingsController(rootShell = rootShellRunner)
+    }
+
     val traceEngine: TraceEngine by lazy {
         TraceEngine(
             sessionStore = sessionStore,
@@ -53,4 +76,24 @@ class FridaScopeApplication : Application() {
             mode = "standalone",
         )
     }
+
+    val localHttpProxy: LocalHttpProxy by lazy {
+        val prefs = AppPreferences(this)
+        LocalHttpProxy(
+            caProvider = { localCaStore.load() },
+            onExchange = { exchange -> traceEngine.ingestProxyExchange(exchange) },
+            captureBodiesProvider = { prefs.isCaptureNetworkBodiesEnabled() },
+            logger = logger,
+        )
+    }
+
+    /**
+     * Application-scoped ownership tracking for Android's global `http_proxy` setting so
+     * activity destruction/recreation never forgets that FridaScope applied the proxy.
+     */
+    @Volatile
+    var appliedGlobalProxyByApp: Boolean = false
+
+    @Volatile
+    var appliedGlobalProxyEndpoint: String? = null
 }
