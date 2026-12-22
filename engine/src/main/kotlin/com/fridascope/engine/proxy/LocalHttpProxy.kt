@@ -326,9 +326,31 @@ class LocalHttpProxy(
                     val opened = try {
                         openUpstreamTcpSocket(target.host, target.port)
                     } catch (err: SocketTimeoutException) {
+                        emitFailedExchange(
+                            scheme = target.scheme,
+                            method = head.method,
+                            host = target.host,
+                            port = target.port,
+                            pathAndQuery = target.pathAndQuery,
+                            statusCode = 504,
+                            statusMessage = "Gateway Timeout",
+                            requestHeaders = head.headers,
+                            error = "Upstream connect timeout: ${err.message ?: err.javaClass.simpleName}",
+                        )
                         writeSimpleErrorResponse(clientOut, 504, "Gateway Timeout")
                         return
                     } catch (err: IOException) {
+                        emitFailedExchange(
+                            scheme = target.scheme,
+                            method = head.method,
+                            host = target.host,
+                            port = target.port,
+                            pathAndQuery = target.pathAndQuery,
+                            statusCode = 502,
+                            statusMessage = "Bad Gateway",
+                            requestHeaders = head.headers,
+                            error = "Upstream connect failed: ${err.message ?: err.javaClass.simpleName}",
+                        )
                         writeSimpleErrorResponse(clientOut, 502, "Bad Gateway")
                         return
                     }
@@ -420,25 +442,76 @@ class LocalHttpProxy(
         }
 
         if (isSelfLoopTarget(host, port, listenPort)) {
+            emitFailedExchange(
+                scheme = "https",
+                method = "CONNECT",
+                host = host,
+                port = port,
+                pathAndQuery = "/",
+                statusCode = 508,
+                statusMessage = "Loop Detected",
+                requestHeaders = connectHead.headers,
+                error = "Self-loop CONNECT rejected for $host:$port",
+            )
             writeSimpleErrorResponse(clientOut, 508, "Loop Detected")
             return
         }
 
         val ca = effectiveCa()
         if (ca == null) {
+            emitFailedExchange(
+                scheme = "https",
+                method = "CONNECT",
+                host = host,
+                port = port,
+                pathAndQuery = "/",
+                statusCode = 503,
+                statusMessage = "Service Unavailable",
+                requestHeaders = connectHead.headers,
+                error = "Local CA unavailable for HTTPS CONNECT",
+            )
             writeSimpleErrorResponse(clientOut, 503, "Service Unavailable")
             return
         }
 
+        val tunnelStartedMs = clockMs()
+        val tunnelStartNanos = System.nanoTime()
+        var clientHandshakeCompleted = false
         var upstreamSsl: SSLSocket? = null
         var clientSsl: SSLSocket? = null
         try {
             val rawUpstream = try {
                 openUpstreamTcpSocket(host, port)
-            } catch (_: SocketTimeoutException) {
+            } catch (err: SocketTimeoutException) {
+                emitFailedExchange(
+                    scheme = "https",
+                    method = "CONNECT",
+                    host = host,
+                    port = port,
+                    pathAndQuery = "/",
+                    statusCode = 504,
+                    statusMessage = "Gateway Timeout",
+                    requestHeaders = connectHead.headers,
+                    error = "Upstream connect timeout: ${err.message ?: err.javaClass.simpleName}",
+                    startedAtMs = tunnelStartedMs,
+                    startNanos = tunnelStartNanos,
+                )
                 writeSimpleErrorResponse(clientOut, 504, "Gateway Timeout")
                 return
-            } catch (_: IOException) {
+            } catch (err: IOException) {
+                emitFailedExchange(
+                    scheme = "https",
+                    method = "CONNECT",
+                    host = host,
+                    port = port,
+                    pathAndQuery = "/",
+                    statusCode = 502,
+                    statusMessage = "Bad Gateway",
+                    requestHeaders = connectHead.headers,
+                    error = "Upstream connect failed: ${err.message ?: err.javaClass.simpleName}",
+                    startedAtMs = tunnelStartedMs,
+                    startNanos = tunnelStartNanos,
+                )
                 writeSimpleErrorResponse(clientOut, 502, "Bad Gateway")
                 return
             }
@@ -447,7 +520,21 @@ class LocalHttpProxy(
                 upgradeUpstreamTls(rawUpstream, host, port)
             } catch (err: IOException) {
                 runCatching { rawUpstream.close() }
-                logger.warn(TAG, "Upstream TLS handshake failed for $host:$port: ${err.message}")
+                val detail = "Upstream TLS handshake failed: ${err.message ?: err.javaClass.simpleName}"
+                logger.warn(TAG, "$detail for $host:$port")
+                emitFailedExchange(
+                    scheme = "https",
+                    method = "CONNECT",
+                    host = host,
+                    port = port,
+                    pathAndQuery = "/",
+                    statusCode = 502,
+                    statusMessage = "Bad Gateway",
+                    requestHeaders = connectHead.headers,
+                    error = detail,
+                    startedAtMs = tunnelStartedMs,
+                    startNanos = tunnelStartNanos,
+                )
                 writeSimpleErrorResponse(clientOut, 502, "Bad Gateway")
                 return
             }
@@ -475,7 +562,27 @@ class LocalHttpProxy(
             }
             activeSockets.add(wrappedClient)
             clientSsl = wrappedClient
-            wrappedClient.startHandshake()
+            try {
+                wrappedClient.startHandshake()
+                clientHandshakeCompleted = true
+            } catch (err: IOException) {
+                val detail = "Client TLS handshake failed: ${err.message ?: err.javaClass.simpleName}"
+                logger.warn(TAG, "$detail for $host:$port")
+                emitFailedExchange(
+                    scheme = "https",
+                    method = "CONNECT",
+                    host = host,
+                    port = port,
+                    pathAndQuery = "/",
+                    statusCode = 0,
+                    statusMessage = "TLS Handshake Failed",
+                    requestHeaders = connectHead.headers,
+                    error = detail,
+                    startedAtMs = tunnelStartedMs,
+                    startNanos = tunnelStartNanos,
+                )
+                return
+            }
 
             val decryptedClientIn = BufferedInputStream(wrappedClient.getInputStream(), 8192)
             val decryptedClientOut = wrappedClient.getOutputStream()
@@ -549,7 +656,23 @@ class LocalHttpProxy(
             // Normal close/reset on TLS tunnel.
         } catch (err: IOException) {
             if (running.get()) {
-                logger.warn(TAG, "HTTPS MITM tunnel error for $host:$port: ${err.message}")
+                val detail = "HTTPS MITM tunnel error: ${err.message ?: err.javaClass.simpleName}"
+                logger.warn(TAG, "$detail for $host:$port")
+                if (!clientHandshakeCompleted) {
+                    emitFailedExchange(
+                        scheme = "https",
+                        method = "CONNECT",
+                        host = host,
+                        port = port,
+                        pathAndQuery = "/",
+                        statusCode = 0,
+                        statusMessage = "Tunnel Error",
+                        requestHeaders = connectHead.headers,
+                        error = detail,
+                        startedAtMs = tunnelStartedMs,
+                        startNanos = tunnelStartNanos,
+                    )
+                }
             }
         } finally {
             clientSsl?.let { sock ->
@@ -776,6 +899,51 @@ class LocalHttpProxy(
             requestBodyCaptured = reqBody.capturedBytes,
             responseBodyCaptured = resBody.capturedBytes,
             correlationId = HttpWireCodec.firstHeader(requestHead.headers, "X-FridaScope-Correlation-Id"),
+        )
+        capturedCount.incrementAndGet()
+        refreshActiveState()
+        runCatching { onExchange(exchange) }.onFailure { err ->
+            logger.warn(TAG, "onExchange callback threw: ${err.message}")
+        }
+    }
+
+    private fun emitFailedExchange(
+        scheme: String,
+        method: String,
+        host: String,
+        port: Int,
+        pathAndQuery: String,
+        statusCode: Int,
+        statusMessage: String,
+        requestHeaders: List<Pair<String, String>>,
+        error: String,
+        startedAtMs: Long = clockMs(),
+        startNanos: Long = System.nanoTime(),
+    ) {
+        val exchangeId = "px_${exchangeSequence.incrementAndGet()}_${Integer.toHexString(random.nextInt())}"
+        val durationMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - startNanos).coerceAtLeast(0L))
+        val exchange = ProxyHttpExchange(
+            exchangeId = exchangeId,
+            scheme = scheme,
+            method = method,
+            url = HttpWireCodec.buildCanonicalUrl(scheme, host, port, pathAndQuery),
+            host = host,
+            port = port,
+            pathAndQuery = pathAndQuery,
+            statusCode = statusCode,
+            statusMessage = statusMessage,
+            startedAtEpochMs = startedAtMs,
+            durationMs = durationMs,
+            requestHeaders = requestHeaders,
+            responseHeaders = emptyList(),
+            requestContentType = HttpWireCodec.firstHeader(requestHeaders, "Content-Type").orEmpty(),
+            responseContentType = "",
+            requestBodyBytes = 0L,
+            responseBodyBytes = 0L,
+            requestBodyCaptured = ByteArray(0),
+            responseBodyCaptured = ByteArray(0),
+            error = TextBounds.truncate(error, 256),
+            correlationId = HttpWireCodec.firstHeader(requestHeaders, "X-FridaScope-Correlation-Id"),
         )
         capturedCount.incrementAndGet()
         refreshActiveState()

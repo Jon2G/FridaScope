@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -115,6 +116,29 @@ data class FridaServerStatus(
     val details: String = "",
 )
 
+@Serializable
+data class DeviceSslStatus(
+    @SerialName("root_available")
+    val rootAvailable: Boolean,
+    @SerialName("kernelsu_detected")
+    val kernelSuDetected: Boolean = false,
+    @SerialName("apex_conscrypt_present")
+    val apexConscryptPresent: Boolean = false,
+    @SerialName("sys_tmpfs_mounted")
+    val sysTmpfsMounted: Boolean = false,
+    @SerialName("apex_tmpfs_mounted")
+    val apexTmpfsMounted: Boolean = false,
+    @SerialName("ksu_module_present")
+    val ksuModulePresent: Boolean = false,
+    @SerialName("ksu_cert_files")
+    val ksuCertFiles: List<String> = emptyList(),
+    @SerialName("der_staged")
+    val derStaged: Boolean = false,
+    @SerialName("global_http_proxy")
+    val globalHttpProxy: String? = null,
+    val details: String = "",
+)
+
 enum class PackageFilter {
     USER,
     SYSTEM,
@@ -168,6 +192,7 @@ class AdbClient(
     companion object {
         const val DEFAULT_FRIDA_PORT: Int = 27042
         const val STANDALONE_APP_PACKAGE: String = "com.fridascope.app"
+        const val ACTION_REFRESH_STATE: String = "com.fridascope.app.action.REFRESH_STATE"
         private val VALID_SESSION_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,64}$""")
         private val VALID_SERIAL_REGEX = Regex("""^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
@@ -430,6 +455,390 @@ class AdbClient(
         return parseFridaServerSocketOutput(result.stdout, remotePort)
     }
 
+    fun startFridaServerLoopback(serial: String, remotePort: Int = DEFAULT_FRIDA_PORT): FridaServerStatus {
+        validateSerial(serial)
+        validatePort(remotePort, "remotePort")
+
+        val current = checkFridaServerReady(serial, remotePort)
+        if (current.running) {
+            if (!current.loopbackOnly) {
+                throw AdbException(current.details)
+            }
+            return current
+        }
+
+        val startScript = "BIN=\$(ls -1 /data/local/tmp/frida-server* 2>/dev/null | head -n 1); " +
+            "if [ -z \"\$BIN\" ]; then echo 'FRIDA_BIN=MISSING'; exit 2; fi; " +
+            "chmod 755 \"\$BIN\" 2>/dev/null || true; " +
+            "nohup \"\$BIN\" -l 127.0.0.1:$remotePort -D >/dev/null 2>&1 </dev/null & " +
+            "sleep 0.6; " +
+            "(ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep :$remotePort || true"
+        val res = runner.run(listOf(adbPath, "-s", serial, "shell", "su -c '$startScript'"))
+        if (res.stdout.contains("FRIDA_BIN=MISSING")) {
+            throw AdbException("No frida-server binary found under /data/local/tmp/frida-server* on $serial")
+        }
+        val post = parseFridaServerSocketOutput(res.stdout, remotePort)
+        if (!post.running) {
+            val detail = (res.stderr.ifBlank { res.stdout }).trim().ifBlank { "socket did not appear" }
+            throw AdbException("Failed to start frida-server on 127.0.0.1:$remotePort: $detail")
+        }
+        if (!post.loopbackOnly) {
+            throw AdbException(post.details)
+        }
+        notifyAppRefresh(serial)
+        return post
+    }
+
+    fun stopFridaServer(serial: String, remotePort: Int = DEFAULT_FRIDA_PORT): FridaServerStatus {
+        validateSerial(serial)
+        validatePort(remotePort, "remotePort")
+        val stopScript = buildString {
+            appendLine("PIDS=\$(pidof frida-server 2>/dev/null || true)")
+            appendLine("if [ -n \"\$PIDS\" ]; then")
+            appendLine("  kill -TERM \$PIDS 2>/dev/null || true")
+            appendLine("  sleep 0.5")
+            appendLine("  PIDS2=\$(pidof frida-server 2>/dev/null || true)")
+            appendLine("  if [ -n \"\$PIDS2\" ]; then kill -9 \$PIDS2 2>/dev/null || true; sleep 0.3; fi")
+            appendLine("fi")
+            append("(ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep :$remotePort || true")
+        }
+        val res = runRootScript(serial, stopScript)
+        val post = parseFridaServerSocketOutput(res.stdout, remotePort)
+        notifyAppRefresh(serial)
+        return post.copy(
+            details = if (!post.running) {
+                "frida-server stopped cleanly on $serial"
+            } else {
+                "Warning: port $remotePort is still listening (${post.bindAddress ?: "unknown"})"
+            },
+        )
+    }
+
+    fun checkSslEnvironment(serial: String): DeviceSslStatus {
+        validateSerial(serial)
+        val probe = buildString {
+            appendLine("if id 2>/dev/null | grep -q uid=0; then echo ROOT=1; else echo ROOT=0; exit 0; fi")
+            appendLine("if [ -d /data/adb/ksu ] || [ -d /data/adb/modules ] || [ -x /data/adb/ksud ]; then echo KSU=1; else echo KSU=0; fi")
+            appendLine("nsenter --mount=/proc/1/ns/mnt -- sh -c '")
+            appendLine("if [ -d /apex/com.android.conscrypt/cacerts ]; then echo APEX=1; else echo APEX=0; fi")
+            appendLine("if grep -q \" /system/etc/security/cacerts tmpfs \" /proc/mounts 2>/dev/null; then echo SYS_TMPFS=1; else echo SYS_TMPFS=0; fi")
+            appendLine("if grep -q \" /apex/com.android.conscrypt/cacerts tmpfs \" /proc/mounts 2>/dev/null; then echo APEX_TMPFS=1; else echo APEX_TMPFS=0; fi")
+            appendLine("' 2>/dev/null || true")
+            appendLine("if [ -d /data/adb/modules/fridascope-ca ]; then")
+            appendLine("  echo KSU_MOD=1")
+            appendLine("  CF=\"\"")
+            appendLine("  for f in /data/adb/modules/fridascope-ca/system/etc/security/cacerts/*.0 /data/adb/modules/fridascope-ca/cacerts/*.0; do")
+            appendLine("    [ -f \"\$f\" ] && CF=\"\${CF}\${CF:+,}\$(basename \"\$f\")\"")
+            appendLine("  done")
+            appendLine("  echo \"KSU_CERTS=\$CF\"")
+            appendLine("else")
+            appendLine("  echo KSU_MOD=0")
+            appendLine("  echo KSU_CERTS=")
+            appendLine("fi")
+            appendLine("if [ -f /data/local/tmp/cert-der.crt ]; then echo DER_STAGED=1; else echo DER_STAGED=0; fi")
+            append("echo \"PROXY=\$(settings get global http_proxy 2>/dev/null || true)\"")
+        }
+        val res = runRootScript(serial, probe)
+        if (res.exitCode != 0 && res.stdout.isBlank()) {
+            return DeviceSslStatus(
+                rootAvailable = false,
+                details = TextBounds.truncate(res.stderr.ifBlank { "su exited ${res.exitCode}" }, 200),
+            )
+        }
+        val kv = LinkedHashMap<String, String>()
+        for (line in res.stdout.lineSequence()) {
+            val idx = line.indexOf('=')
+            if (idx > 0) {
+                kv[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+            }
+        }
+        val rawProxy = kv["PROXY"]?.takeIf {
+            it.isNotBlank() && !it.equals("null", true) && it != ":0" && !it.equals("none", true)
+        }
+        val ksuCerts = kv["KSU_CERTS"]
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.matches(Regex("^[0-9a-f]{8}\\.0$")) }
+            ?.distinct()
+            ?: emptyList()
+        return DeviceSslStatus(
+            rootAvailable = kv["ROOT"] == "1",
+            kernelSuDetected = kv["KSU"] == "1",
+            apexConscryptPresent = kv["APEX"] == "1",
+            sysTmpfsMounted = kv["SYS_TMPFS"] == "1",
+            apexTmpfsMounted = kv["APEX_TMPFS"] == "1",
+            ksuModulePresent = kv["KSU_MOD"] == "1",
+            ksuCertFiles = ksuCerts,
+            derStaged = kv["DER_STAGED"] == "1",
+            globalHttpProxy = rawProxy,
+            details = "SSL environment probed on $serial",
+        )
+    }
+
+    fun clearGlobalProxy(serial: String): String {
+        validateSerial(serial)
+        val res = runner.run(
+            listOf(adbPath, "-s", serial, "shell", "su -c 'settings put global http_proxy :0 && settings delete global http_proxy'"),
+        )
+        if (res.exitCode != 0) {
+            throw AdbException("Failed to clear global http_proxy on $serial: ${res.stderr.ifBlank { res.stdout }}")
+        }
+        notifyAppRefresh(serial)
+        return "Cleared global http_proxy on $serial"
+    }
+
+    fun applyGlobalProxy(serial: String, port: Int): String {
+        validateSerial(serial)
+        validatePort(port, "proxyPort")
+        val endpoint = "127.0.0.1:$port"
+        val res = runner.run(
+            listOf(adbPath, "-s", serial, "shell", "su -c 'settings put global http_proxy $endpoint'"),
+        )
+        if (res.exitCode != 0) {
+            throw AdbException("Failed to set global http_proxy $endpoint on $serial: ${res.stderr.ifBlank { res.stdout }}")
+        }
+        notifyAppRefresh(serial)
+        return endpoint
+    }
+
+    fun reversePort(serial: String, remotePort: Int, localPort: Int): AdbForwardHandle {
+        validateSerial(serial)
+        validatePort(remotePort, "remotePort")
+        validatePort(localPort, "localPort")
+        runCatching {
+            runner.run(listOf(adbPath, "-s", serial, "reverse", "--remove", "tcp:$remotePort"))
+        }
+        val res = runner.run(listOf(adbPath, "-s", serial, "reverse", "tcp:$remotePort", "tcp:$localPort"))
+        if (res.exitCode != 0) {
+            val detail = (res.stderr.ifBlank { res.stdout }).trim()
+            throw AdbException("adb reverse tcp:$remotePort tcp:$localPort failed on $serial: $detail")
+        }
+        return AdbForwardHandle(
+            serial = serial,
+            localPort = localPort,
+            remotePort = remotePort,
+            onClose = {
+                runCatching {
+                    runner.run(listOf(adbPath, "-s", serial, "reverse", "--remove", "tcp:$remotePort"))
+                }
+            },
+        )
+    }
+
+    fun installSystemCa(
+        serial: String,
+        sourcePemFile: File,
+        certFileName: String,
+        persistKernelSuModule: Boolean = true,
+    ): DeviceSslStatus {
+        validateSerial(serial)
+        require(certFileName.matches(Regex("^[0-9a-f]{8}\\.0$"))) {
+            "Invalid Android CA filename: $certFileName"
+        }
+        require(sourcePemFile.isFile) { "Source PEM file not found: ${sourcePemFile.path}" }
+        val pemB64 = Base64.getEncoder().encodeToString(sourcePemFile.readBytes())
+        val script = buildString {
+            appendLine("set -e")
+            appendLine("SRC_CERT=/data/local/tmp/fridascope-ca-stage.pem")
+            appendLine("echo '$pemB64' | base64 -d > \"\$SRC_CERT\"")
+            appendLine("chmod 644 \"\$SRC_CERT\"")
+            appendLine("nsenter --mount=/proc/1/ns/mnt -- sh -c '")
+            appendLine("set -e")
+            appendLine("SYS_DIR=/system/etc/security/cacerts")
+            appendLine("APEX_DIR=/apex/com.android.conscrypt/cacerts")
+            appendLine("TMP_DIR=/data/local/tmp/fridascope-cacerts")
+            appendLine("if [ -d \"\$APEX_DIR\" ]; then ACTIVE_SRC=\"\$APEX_DIR\"; else ACTIVE_SRC=\"\$SYS_DIR\"; fi")
+            appendLine("if ! grep -q \" \$SYS_DIR tmpfs \" /proc/mounts 2>/dev/null; then")
+            appendLine("  rm -rf \"\$TMP_DIR\" && mkdir -p \"\$TMP_DIR\"")
+            appendLine("  cp -f \"\$ACTIVE_SRC\"/* \"\$TMP_DIR\"/ 2>/dev/null || true")
+            appendLine("  mount -t tmpfs -o mode=755,uid=0,gid=0 tmpfs \"\$SYS_DIR\"")
+            appendLine("  cp -f \"\$TMP_DIR\"/* \"\$SYS_DIR\"/ 2>/dev/null || true")
+            appendLine("  rm -rf \"\$TMP_DIR\"")
+            appendLine("fi")
+            appendLine("cp -f /data/local/tmp/fridascope-ca-stage.pem \"\$SYS_DIR/$certFileName\"")
+            appendLine("chown 0:0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || true")
+            appendLine("chmod 755 \"\$SYS_DIR\"")
+            appendLine("chmod 644 \"\$SYS_DIR\"/* 2>/dev/null || true")
+            appendLine("chcon u:object_r:system_security_cacerts_file:s0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || chcon u:object_r:system_file:s0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || true")
+            appendLine("if [ -d \"\$APEX_DIR\" ]; then")
+            appendLine("  if ! grep -q \" \$APEX_DIR tmpfs \" /proc/mounts 2>/dev/null; then")
+            appendLine("    mount --bind \"\$SYS_DIR\" \"\$APEX_DIR\"")
+            appendLine("  fi")
+            appendLine("  for ZNAME in zygote zygote64 webview_zygote; do")
+            appendLine("    for ZPID in \$(pidof \"\$ZNAME\" 2>/dev/null || true); do")
+            appendLine("      if [ -r \"/proc/\$ZPID/ns/mnt\" ] && ! grep -q \" \$APEX_DIR tmpfs \" \"/proc/\$ZPID/mounts\" 2>/dev/null; then")
+            appendLine("        nsenter --mount=\"/proc/\$ZPID/ns/mnt\" -- mount --bind \"\$SYS_DIR\" \"\$APEX_DIR\" 2>/dev/null || true")
+            appendLine("      fi")
+            appendLine("      (ps -A -o pid=,ppid= 2>/dev/null || ps -o pid,ppid 2>/dev/null) | while read -r CPID CPPID; do")
+            appendLine("        if [ \"\$CPPID\" = \"\$ZPID\" ] && [ -r \"/proc/\$CPID/ns/mnt\" ] && ! grep -q \" \$APEX_DIR tmpfs \" \"/proc/\$CPID/mounts\" 2>/dev/null; then")
+            appendLine("          nsenter --mount=\"/proc/\$CPID/ns/mnt\" -- mount --bind \"\$SYS_DIR\" \"\$APEX_DIR\" 2>/dev/null || true")
+            appendLine("        fi")
+            appendLine("      done")
+            appendLine("    done")
+            appendLine("  done")
+            appendLine("fi")
+            appendLine("'")
+            if (persistKernelSuModule) {
+                appendLine("if [ -d /data/adb/modules ]; then")
+                appendLine("  mkdir -p /data/adb/modules/fridascope-ca/system/etc/security/cacerts")
+                appendLine("  cp -f \"\$SRC_CERT\" \"/data/adb/modules/fridascope-ca/system/etc/security/cacerts/$certFileName\"")
+                appendLine("  chmod 755 /data/adb/modules/fridascope-ca /data/adb/modules/fridascope-ca/system /data/adb/modules/fridascope-ca/system/etc /data/adb/modules/fridascope-ca/system/etc/security /data/adb/modules/fridascope-ca/system/etc/security/cacerts")
+                appendLine("  chmod 644 \"/data/adb/modules/fridascope-ca/system/etc/security/cacerts/$certFileName\"")
+                appendLine("  cat <<'FRIDASCOPE_PROP' > /data/adb/modules/fridascope-ca/module.prop")
+                appendLine("id=fridascope-ca")
+                appendLine("name=FridaScope Local CA")
+                appendLine("version=1.0.0")
+                appendLine("versionCode=1")
+                appendLine("author=FridaScope")
+                appendLine("description=Persists FridaScope local CA into Android system and APEX Conscrypt certificate stores.")
+                appendLine("FRIDASCOPE_PROP")
+                appendLine("  cat <<'FRIDASCOPE_SERVICE' > /data/adb/modules/fridascope-ca/service.sh")
+                appendLine("#!/system/bin/sh")
+                appendLine("MODDIR=\${0%/*}")
+                appendLine("if [ \"\$1\" != \"--in-pid1\" ] && command -v nsenter >/dev/null 2>&1 && [ -r /proc/1/ns/mnt ]; then")
+                appendLine("  exec nsenter --mount=/proc/1/ns/mnt -- sh \"\$0\" --in-pid1")
+                appendLine("fi")
+                appendLine("MOD_CERTS=\"\$MODDIR/system/etc/security/cacerts\"")
+                appendLine("SYS_DIR=/system/etc/security/cacerts")
+                appendLine("APEX_DIR=/apex/com.android.conscrypt/cacerts")
+                appendLine("TMP_DIR=/data/local/tmp/fridascope-cacerts")
+                appendLine("[ -d \"\$MOD_CERTS\" ] || exit 0")
+                appendLine("WAIT_COUNT=0")
+                appendLine("while [ \"\$WAIT_COUNT\" -lt 60 ]; do")
+                appendLine("  if [ -d \"\$APEX_DIR\" ] && (pidof zygote64 >/dev/null 2>&1 || pidof zygote >/dev/null 2>&1); then break; fi")
+                appendLine("  WAIT_COUNT=\$((WAIT_COUNT + 1)); sleep 1")
+                appendLine("done")
+                appendLine("if [ -d \"\$APEX_DIR\" ]; then ACTIVE_SRC=\"\$APEX_DIR\"; else ACTIVE_SRC=\"\$SYS_DIR\"; fi")
+                appendLine("if ! grep -q \" \$SYS_DIR tmpfs \" /proc/mounts 2>/dev/null; then")
+                appendLine("  rm -rf \"\$TMP_DIR\" && mkdir -p \"\$TMP_DIR\"")
+                appendLine("  cp -f \"\$ACTIVE_SRC\"/* \"\$TMP_DIR\"/ 2>/dev/null || true")
+                appendLine("  mount -t tmpfs -o mode=755,uid=0,gid=0 tmpfs \"\$SYS_DIR\"")
+                appendLine("  cp -f \"\$TMP_DIR\"/* \"\$SYS_DIR\"/ 2>/dev/null || true")
+                appendLine("  rm -rf \"\$TMP_DIR\"")
+                appendLine("fi")
+                appendLine("cp -f \"\$MOD_CERTS\"/*.0 \"\$SYS_DIR\"/ 2>/dev/null || true")
+                appendLine("chown 0:0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || true")
+                appendLine("chmod 755 \"\$SYS_DIR\"")
+                appendLine("chmod 644 \"\$SYS_DIR\"/* 2>/dev/null || true")
+                appendLine("chcon u:object_r:system_security_cacerts_file:s0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || chcon u:object_r:system_file:s0 \"\$SYS_DIR\" \"\$SYS_DIR\"/* 2>/dev/null || true")
+                appendLine("if [ -d \"\$APEX_DIR\" ]; then")
+                appendLine("  if ! grep -q \" \$APEX_DIR tmpfs \" /proc/mounts 2>/dev/null; then mount --bind \"\$SYS_DIR\" \"\$APEX_DIR\"; fi")
+                appendLine("  for ZNAME in zygote zygote64 webview_zygote; do")
+                appendLine("    for ZPID in \$(pidof \"\$ZNAME\" 2>/dev/null || true); do")
+                appendLine("      if [ -r \"/proc/\$ZPID/ns/mnt\" ] && ! grep -q \" \$APEX_DIR tmpfs \" \"/proc/\$ZPID/mounts\" 2>/dev/null; then")
+                appendLine("        nsenter --mount=\"/proc/\$ZPID/ns/mnt\" -- mount --bind \"\$SYS_DIR\" \"\$APEX_DIR\" 2>/dev/null || true")
+                appendLine("      fi")
+                appendLine("    done")
+                appendLine("  done")
+                appendLine("fi")
+                appendLine("FRIDASCOPE_SERVICE")
+                appendLine("  chmod 755 /data/adb/modules/fridascope-ca/service.sh")
+                appendLine("fi")
+            }
+            append("rm -f \"\$SRC_CERT\"")
+        }
+        val res = runRootScript(serial, script)
+        if (res.exitCode != 0) {
+            throw AdbException("Failed to install system CA $certFileName on $serial: ${res.stderr.ifBlank { res.stdout }}")
+        }
+        notifyAppRefresh(serial)
+        return checkSslEnvironment(serial).copy(
+            details = "Installed $certFileName to system/APEX Conscrypt store on $serial",
+        )
+    }
+
+    fun stageDerCertificate(
+        serial: String,
+        sourceDerFile: File,
+        expectedDerSha256Hex: String,
+    ): DeviceSslStatus {
+        validateSerial(serial)
+        require(sourceDerFile.isFile) { "Source DER file not found: ${sourceDerFile.path}" }
+        val derB64 = Base64.getEncoder().encodeToString(sourceDerFile.readBytes())
+        val script = buildString {
+            appendLine("set -e")
+            appendLine("echo '$derB64' | base64 -d > /data/local/tmp/cert-der.crt")
+            appendLine("chmod 644 /data/local/tmp/cert-der.crt")
+            append("sha256sum /data/local/tmp/cert-der.crt 2>/dev/null || wc -c < /data/local/tmp/cert-der.crt")
+        }
+        val res = runRootScript(serial, script)
+        if (res.exitCode != 0) {
+            throw AdbException("Failed to stage /data/local/tmp/cert-der.crt on $serial: ${res.stderr.ifBlank { res.stdout }}")
+        }
+        if (res.stdout.isNotBlank() && !res.stdout.lowercase(Locale.US).contains(expectedDerSha256Hex.lowercase(Locale.US))) {
+            throw AdbException("Staged DER SHA-256 mismatch on $serial: ${res.stdout.trim()}")
+        }
+        notifyAppRefresh(serial)
+        return checkSslEnvironment(serial).copy(
+            details = "Staged /data/local/tmp/cert-der.crt (SHA-256 verified) on $serial",
+        )
+    }
+
+    fun restoreDeviceSslAndProxy(serial: String): DeviceSslStatus {
+        validateSerial(serial)
+        val restoreScript = buildString {
+            appendLine("CERTS=\"\"")
+            appendLine("for f in /data/adb/modules/fridascope-ca/system/etc/security/cacerts/*.0 /data/adb/modules/fridascope-ca/cacerts/*.0; do")
+            appendLine("  [ -f \"\$f\" ] && CERTS=\"\$CERTS \$(basename \"\$f\")\"")
+            appendLine("done")
+            appendLine("rm -rf /data/adb/modules/fridascope-ca /data/local/tmp/fridascope-cacerts /data/local/tmp/cert-der.crt /data/local/tmp/fridascope-ca-stage.pem 2>/dev/null || true")
+            appendLine("export FRIDASCOPE_CERTS=\"\$CERTS\"")
+            appendLine("nsenter --mount=/proc/1/ns/mnt -- sh -c '")
+            appendLine("for c in \$FRIDASCOPE_CERTS; do")
+            appendLine("  rm -f \"/apex/com.android.conscrypt/cacerts/\$c\" \"/system/etc/security/cacerts/\$c\" 2>/dev/null || true")
+            appendLine("done")
+            appendLine("for ZNAME in zygote zygote64 webview_zygote; do")
+            appendLine("  for ZPID in \$(pidof \"\$ZNAME\" 2>/dev/null || true); do")
+            appendLine("    if [ -r \"/proc/\$ZPID/ns/mnt\" ] && grep -q \" /apex/com.android.conscrypt/cacerts tmpfs \" \"/proc/\$ZPID/mounts\" 2>/dev/null; then")
+            appendLine("      nsenter --mount=\"/proc/\$ZPID/ns/mnt\" -- umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true")
+            appendLine("    fi")
+            appendLine("    (ps -A -o pid=,ppid= 2>/dev/null || ps -o pid,ppid 2>/dev/null) | while read -r CPID CPPID; do")
+            appendLine("      if [ \"\$CPPID\" = \"\$ZPID\" ] && [ -r \"/proc/\$CPID/ns/mnt\" ] && grep -q \" /apex/com.android.conscrypt/cacerts tmpfs \" \"/proc/\$CPID/mounts\" 2>/dev/null; then")
+            appendLine("        nsenter --mount=\"/proc/\$CPID/ns/mnt\" -- umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true")
+            appendLine("      fi")
+            appendLine("    done")
+            appendLine("  done")
+            appendLine("done")
+            appendLine("if grep -q \" /apex/com.android.conscrypt/cacerts tmpfs \" /proc/mounts 2>/dev/null; then umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; fi")
+            appendLine("if grep -q \" /system/etc/security/cacerts tmpfs \" /proc/mounts 2>/dev/null; then umount -l /system/etc/security/cacerts 2>/dev/null || true; fi")
+            appendLine("' 2>/dev/null || true")
+            append("settings put global http_proxy :0 && settings delete global http_proxy")
+        }
+        val res = runRootScript(serial, restoreScript)
+        if (res.exitCode != 0) {
+            throw AdbException("Failed to restore device SSL/proxy on $serial: ${res.stderr.ifBlank { res.stdout }}")
+        }
+        notifyAppRefresh(serial)
+        return checkSslEnvironment(serial).copy(
+            details = "Restored system/APEX CA store, removed KernelSU module & cert-der.crt, and cleared global http_proxy on $serial",
+        )
+    }
+
+    private fun runRootScript(serial: String, script: String): CommandResult {
+        val unixScript = script.replace("\r\n", "\n")
+        val b64 = Base64.getEncoder().encodeToString(unixScript.toByteArray(Charsets.UTF_8))
+        return runner.run(listOf(adbPath, "-s", serial, "shell", "echo $b64 | base64 -d | su -c sh"))
+    }
+
+    private fun notifyAppRefresh(serial: String) {
+        runCatching {
+            runner.run(
+                listOf(
+                    adbPath,
+                    "-s",
+                    serial,
+                    "shell",
+                    "am",
+                    "broadcast",
+                    "-a",
+                    ACTION_REFRESH_STATE,
+                    "-p",
+                    STANDALONE_APP_PACKAGE,
+                ),
+            )
+        }
+    }
+
     fun listInstalledApps(
         serial: String,
         filter: PackageFilter = PackageFilter.USER,
@@ -576,6 +985,47 @@ class AdbClient(
         val encoded = canonicalJson.encodeToString(safeReport)
         writeFileAtomic(destFile, encoded)
         return destFile
+    }
+
+    fun pushSessionToApp(serial: String, report: SessionReport): Boolean {
+        validateSerial(serial)
+        validateSessionId(report.sessionId)
+        val safeReport = boundReport(report)
+        val encoded = canonicalJson.encodeToString(safeReport)
+        val tempFile = Files.createTempFile("fridascope-push-${report.sessionId}-", ".json").toFile()
+        val remoteTmp = "/data/local/tmp/fridascope-sess-${report.sessionId}.json"
+        try {
+            writeFileAtomic(tempFile, encoded)
+            val pushRes = runner.run(listOf(adbPath, "-s", serial, "push", tempFile.absolutePath, remoteTmp))
+            if (pushRes.exitCode != 0) {
+                return false
+            }
+            val copyScript = buildString {
+                appendLine("set -e")
+                appendLine("TARGET_DIR=/data/data/$STANDALONE_APP_PACKAGE/files/sessions")
+                appendLine("TARGET_FILE=\"\$TARGET_DIR/${report.sessionId}.json\"")
+                appendLine("if run-as $STANDALONE_APP_PACKAGE sh -c \"mkdir -p files/sessions && cp '$remoteTmp' 'files/sessions/${report.sessionId}.json.tmp' && mv 'files/sessions/${report.sessionId}.json.tmp' 'files/sessions/${report.sessionId}.json'\" 2>/dev/null; then")
+                appendLine("  :")
+                appendLine("else")
+                appendLine("  APP_OWNER=\$(stat -c '%u:%g' /data/data/$STANDALONE_APP_PACKAGE 2>/dev/null || echo '0:0')")
+                appendLine("  mkdir -p \"\$TARGET_DIR\"")
+                appendLine("  cp '$remoteTmp' \"\$TARGET_FILE.tmp\"")
+                appendLine("  chown \"\$APP_OWNER\" \"\$TARGET_DIR\" \"\$TARGET_FILE.tmp\" 2>/dev/null || true")
+                appendLine("  chmod 600 \"\$TARGET_FILE.tmp\" 2>/dev/null || true")
+                appendLine("  mv \"\$TARGET_FILE.tmp\" \"\$TARGET_FILE\"")
+                appendLine("fi")
+                append("rm -f '$remoteTmp'")
+            }
+            val moveRes = runRootScript(serial, copyScript)
+            if (moveRes.exitCode != 0) {
+                runCatching { runner.run(listOf(adbPath, "-s", serial, "shell", "rm", "-f", remoteTmp)) }
+                return false
+            }
+            notifyAppRefresh(serial)
+            return true
+        } finally {
+            runCatching { tempFile.delete() }
+        }
     }
 
     private fun queryPackages(serial: String, flag: String): List<String> {

@@ -10,6 +10,7 @@ import com.fridascope.app.root.ServerDiagnostics
 import com.fridascope.app.root.ServerHealthKind
 import com.fridascope.app.service.TraceForegroundService
 import com.fridascope.app.ssl.SslEnvironmentStatus
+import com.fridascope.app.ssl.SslRestoreState
 import com.fridascope.engine.codeshare.CachedCodeShareScript
 import com.fridascope.engine.codeshare.CodeShareClient
 import com.fridascope.engine.codeshare.CodeShareSummary
@@ -47,6 +48,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val codeShareStore = app.codeShareStore
     private val codeShareClient = app.codeShareClient
     private val localCaStore = app.localCaStore
+    private val sslRestoreStateStore = app.sslRestoreStateStore
     private val sslCertInstallManager = app.sslCertInstallManager
     private val proxySettingsController = app.proxySettingsController
     private val localHttpProxy = app.localHttpProxy
@@ -175,6 +177,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _sslEnvStatus = MutableStateFlow<SslEnvironmentStatus?>(null)
     val sslEnvStatus: StateFlow<SslEnvironmentStatus?> = _sslEnvStatus.asStateFlow()
+
+    private val _sslRestoreState = MutableStateFlow(sslRestoreStateStore.load())
+    val sslRestoreState: StateFlow<SslRestoreState> = _sslRestoreState.asStateFlow()
 
     private val _sslBusyAction = MutableStateFlow<String?>(null)
     val sslBusyAction: StateFlow<String?> = _sslBusyAction.asStateFlow()
@@ -786,12 +791,37 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         _caInfo.value = info
         val env = runCatching { sslCertInstallManager.probeEnvironment(info) }.getOrNull()
         if (env != null) {
+            if (env.rootAvailable) {
+                val tracked = runCatching { sslRestoreStateStore.load() }.getOrDefault(SslRestoreState())
+                if (!env.isSystemOverlayActive &&
+                    !env.ksuModulePresent &&
+                    env.detectedKsuCertFiles.isEmpty() &&
+                    env.systemStoreStatus == com.fridascope.app.ssl.CertStoreStatus.NOT_INSTALLED &&
+                    (tracked.installedSystemCerts.isNotEmpty() || tracked.systemTmpfsMountedByApp)
+                ) {
+                    runCatching {
+                        sslRestoreStateStore.clearSystemCerts(tracked.installedSystemCerts, unmountedOverlay = true)
+                    }
+                }
+                if (env.derStagingStatus == com.fridascope.app.ssl.StagingStatus.NOT_STAGED && tracked.stagedDerByApp) {
+                    runCatching { sslRestoreStateStore.setStagedDerByApp(false) }
+                }
+                if (env.activeGlobalHttpProxy == null &&
+                    localHttpProxy.state.value.status != ProxyStatus.RUNNING &&
+                    tracked.hasRecordedPreviousProxy
+                ) {
+                    app.appliedGlobalProxyByApp = false
+                    app.appliedGlobalProxyEndpoint = null
+                    runCatching { sslRestoreStateStore.clearPreviousGlobalProxy() }
+                }
+            }
             _sslEnvStatus.value = env
             _activeGlobalHttpProxy.value = env.activeGlobalHttpProxy
                 ?: runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
         } else {
             _activeGlobalHttpProxy.value = runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
         }
+        _sslRestoreState.value = runCatching { sslRestoreStateStore.load() }.getOrDefault(SslRestoreState())
     }
 
     fun createOrReplaceCa(replace: Boolean) {
@@ -885,6 +915,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     sourceDerFile = localCaStore.certDerFile,
                     expectedDerSha256Hex = info.derSha256Hex,
                 )
+                if (result.isSuccess) {
+                    runCatching { sslRestoreStateStore.setStagedDerByApp(true) }
+                }
                 refreshSslStatusBlocking()
                 _sslMessage.value = result.fold(
                     onSuccess = { it },
@@ -902,6 +935,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
             _sslBusyAction.value = "Removing staged DER..."
             try {
                 val result = sslCertInstallManager.removeStagedDerCertificate()
+                if (result.isSuccess) {
+                    runCatching { sslRestoreStateStore.setStagedDerByApp(false) }
+                }
                 refreshSslStatusBlocking()
                 _sslMessage.value = result.fold(
                     onSuccess = { it },
@@ -916,6 +952,13 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     suspend fun buildUserCertInstallIntent(): Intent? =
         withContext(Dispatchers.IO) {
             val ca = runCatching { localCaStore.load() }.getOrNull() ?: return@withContext null
+            val info = LocalCaGenerator.inspectCertificate(
+                certificate = ca.certificate,
+                certificateDer = ca.certificateDer,
+                certificatePem = ca.certificatePem,
+            )
+            runCatching { sslRestoreStateStore.recordUserCertInstalled(info.androidCertFileName) }
+            _sslRestoreState.value = runCatching { sslRestoreStateStore.load() }.getOrDefault(SslRestoreState())
             sslCertInstallManager.createUserInstallIntent(ca)
         }
 
@@ -924,12 +967,17 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch(Dispatchers.IO) {
             _sslBusyAction.value = "Removing CA from user store..."
             try {
-                val info = localCaStore.inspect()
-                if (info == null) {
-                    _sslMessage.value = "No active local CA to resolve user store filename."
+                val tracked = sslRestoreStateStore.load().installedUserCerts
+                val activeName = localCaStore.inspect()?.androidCertFileName
+                val targets = (tracked + listOfNotNull(activeName)).distinct()
+                if (targets.isEmpty()) {
+                    _sslMessage.value = "No active or tracked user CA certificates to remove."
                     return@launch
                 }
-                val result = sslCertInstallManager.removeFromUserStoreRoot(info.androidCertFileName)
+                val result = sslCertInstallManager.removeMultipleFromUserStoreRoot(targets)
+                if (result.isSuccess) {
+                    runCatching { sslRestoreStateStore.clearUserCerts(targets) }
+                }
                 refreshSslStatusBlocking()
                 _sslMessage.value = result.fold(
                     onSuccess = { it },
@@ -951,11 +999,21 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     _sslMessage.value = "Create a local CA first before installing to system store."
                     return@launch
                 }
+                val preEnv = runCatching { sslCertInstallManager.probeEnvironment(info) }.getOrNull()
+                val alreadyMountedTmpfs = preEnv?.isSystemOverlayActive == true
                 val result = sslCertInstallManager.installToSystemStore(
                     sourcePemFile = localCaStore.certPemFile,
                     certFileName = info.androidCertFileName,
                     persistKernelSuModule = _kernelSuPersistCa.value,
                 )
+                if (result.isSuccess) {
+                    runCatching {
+                        sslRestoreStateStore.recordSystemCertInstalled(
+                            certFileName = info.androidCertFileName,
+                            mountedTmpfsByApp = !alreadyMountedTmpfs,
+                        )
+                    }
+                }
                 refreshSslStatusBlocking()
                 _sslMessage.value = result.fold(
                     onSuccess = { it },
@@ -970,19 +1028,143 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     fun removeSystemStoreCert() {
         if (_sslBusyAction.value != null) return
         viewModelScope.launch(Dispatchers.IO) {
-            _sslBusyAction.value = "Removing CA from system/APEX store..."
+            _sslBusyAction.value = "Restoring stock system/APEX CA store..."
             try {
-                val info = localCaStore.inspect()
-                if (info == null) {
-                    _sslMessage.value = "No active local CA to resolve system store filename."
-                    return@launch
+                val preEnv = runCatching { sslCertInstallManager.probeEnvironment(localCaStore.inspect()) }.getOrNull()
+                val tracked = sslRestoreStateStore.load()
+                val activeName = localCaStore.inspect()?.androidCertFileName
+                val targets = (
+                    tracked.installedSystemCerts +
+                        (preEnv?.detectedKsuCertFiles ?: emptyList()) +
+                        listOfNotNull(activeName)
+                    ).distinct()
+                val shouldUnmount = true
+                val result = sslCertInstallManager.removeAndRestoreSystemStore(
+                    certFileNames = targets,
+                    unmountOverlay = shouldUnmount,
+                )
+                if (result.isSuccess) {
+                    runCatching {
+                        sslRestoreStateStore.clearSystemCerts(targets, unmountedOverlay = shouldUnmount)
+                    }
                 }
-                val result = sslCertInstallManager.removeFromSystemStore(info.androidCertFileName)
                 refreshSslStatusBlocking()
                 _sslMessage.value = result.fold(
-                    onSuccess = { it },
+                    onSuccess = { "$it. Restart apps for immediate effect." },
                     onFailure = { it.message ?: "Failed to remove CA from system store" },
                 )
+            } finally {
+                _sslBusyAction.value = null
+            }
+        }
+    }
+
+    fun restoreDeviceSslAndProxy(deleteLocalCa: Boolean) {
+        if (_sslBusyAction.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _sslBusyAction.value = "Restoring device SSL stores & proxy..."
+            val issues = ArrayList<String>()
+            val restored = ArrayList<String>()
+            try {
+                // 1. Stop local proxy if running
+                val snap = localHttpProxy.state.value
+                if (snap.status == ProxyStatus.RUNNING) {
+                    runCatching { localHttpProxy.stop() }
+                    restored.add("proxy stopped")
+                }
+
+                // 2. Restore original global http_proxy (or clear if FridaScope applied / dangling loopback)
+                val restoreState = sslRestoreStateStore.load()
+                val currentGlobal = _activeGlobalHttpProxy.value
+                    ?: runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+                val shouldRestoreProxy = restoreState.hasRecordedPreviousProxy ||
+                    app.appliedGlobalProxyByApp ||
+                    isDanglingLoopbackProxy(currentGlobal, proxyRunning = false)
+                if (shouldRestoreProxy) {
+                    val proxyRes = if (restoreState.hasRecordedPreviousProxy) {
+                        proxySettingsController.restoreGlobalProxy(restoreState.previousGlobalHttpProxy)
+                    } else {
+                        proxySettingsController.clearGlobalProxy()
+                    }
+                    proxyRes.fold(
+                        onSuccess = {
+                            app.appliedGlobalProxyByApp = false
+                            app.appliedGlobalProxyEndpoint = null
+                            runCatching { sslRestoreStateStore.clearPreviousGlobalProxy() }
+                            restored.add(
+                                if (restoreState.previousGlobalHttpProxy != null) {
+                                    "proxy restored (${restoreState.previousGlobalHttpProxy})"
+                                } else {
+                                    "proxy cleared"
+                                },
+                            )
+                        },
+                        onFailure = { err -> issues.add("proxy: ${err.message}") },
+                    )
+                }
+
+                // 3. Probe device to pick up any certs in KernelSU module
+                val activeCaInfo = runCatching { localCaStore.inspect() }.getOrNull()
+                val preEnv = runCatching { sslCertInstallManager.probeEnvironment(activeCaInfo) }.getOrNull()
+                val allSystemTargets = (
+                    restoreState.installedSystemCerts +
+                        (preEnv?.detectedKsuCertFiles ?: emptyList()) +
+                        listOfNotNull(activeCaInfo?.androidCertFileName)
+                    ).distinct()
+                val allUserTargets = (
+                    restoreState.installedUserCerts +
+                        listOfNotNull(activeCaInfo?.androidCertFileName)
+                    ).distinct()
+
+                // 4. Remove system/APEX certs, remove KernelSU module, and unmount tmpfs overlays
+                if (allSystemTargets.isNotEmpty() || preEnv?.isSystemOverlayActive == true || preEnv?.ksuModulePresent == true) {
+                    val sysRes = sslCertInstallManager.removeAndRestoreSystemStore(
+                        certFileNames = allSystemTargets,
+                        unmountOverlay = true,
+                    )
+                    sysRes.fold(
+                        onSuccess = {
+                            runCatching { sslRestoreStateStore.clearSystemCerts(allSystemTargets, unmountedOverlay = true) }
+                            restored.add("system/APEX store restored to stock")
+                        },
+                        onFailure = { err -> issues.add("system store: ${err.message}") },
+                    )
+                }
+
+                // 5. Remove tracked user store certs
+                if (allUserTargets.isNotEmpty()) {
+                    val userRes = sslCertInstallManager.removeMultipleFromUserStoreRoot(allUserTargets)
+                    userRes.fold(
+                        onSuccess = {
+                            runCatching { sslRestoreStateStore.clearUserCerts(allUserTargets) }
+                            restored.add("user store cleaned")
+                        },
+                        onFailure = { err -> issues.add("user store: ${err.message}") },
+                    )
+                }
+
+                // 6. Remove staged DER and temporary files
+                val derRes = sslCertInstallManager.removeStagedArtifacts()
+                derRes.fold(
+                    onSuccess = {
+                        runCatching { sslRestoreStateStore.setStagedDerByApp(false) }
+                        restored.add("DER staging removed")
+                    },
+                    onFailure = { err -> issues.add("DER staging: ${err.message}") },
+                )
+
+                // 7. Optionally remove FridaScope's local CA keypair
+                if (deleteLocalCa) {
+                    val deleted = runCatching { localCaStore.remove() }.getOrDefault(false)
+                    if (deleted) restored.add("local CA deleted")
+                }
+
+                refreshSslStatusBlocking()
+                _sslMessage.value = if (issues.isEmpty()) {
+                    "Device restored: ${restored.joinToString(", ")}. Restart apps for full effect."
+                } else {
+                    "Partial restore (${restored.joinToString(", ")}). Issues: ${issues.joinToString("; ")}"
+                }
             } finally {
                 _sslBusyAction.value = null
             }
@@ -1040,6 +1222,10 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                     onSuccess = { boundPort ->
                         var suffix = ""
                         if (autoApplyGlobal) {
+                            if (!app.appliedGlobalProxyByApp) {
+                                val prev = runCatching { proxySettingsController.readGlobalProxy() }.getOrNull()
+                                runCatching { sslRestoreStateStore.recordPreviousGlobalProxyIfUnset(prev) }
+                            }
                             val globalRes = proxySettingsController.applyGlobalProxy(boundPort)
                             globalRes.fold(
                                 onSuccess = { endpoint ->
@@ -1088,12 +1274,20 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                         stoppedPort = stoppedPort,
                     )
                 ) {
-                    val clearRes = proxySettingsController.clearGlobalProxy()
+                    val savedPrev = sslRestoreStateStore.load()
+                    val clearRes = if (savedPrev.hasRecordedPreviousProxy) {
+                        proxySettingsController.restoreGlobalProxy(savedPrev.previousGlobalHttpProxy)
+                    } else {
+                        proxySettingsController.clearGlobalProxy()
+                    }
                     app.appliedGlobalProxyByApp = false
                     app.appliedGlobalProxyEndpoint = null
+                    if (clearRes.isSuccess) {
+                        runCatching { sslRestoreStateStore.clearPreviousGlobalProxy() }
+                    }
                     suffix = clearRes.fold(
-                        onSuccess = { " · cleared global HTTP proxy" },
-                        onFailure = { " · failed to clear global proxy: ${it.message}" },
+                        onSuccess = { " · $it" },
+                        onFailure = { " · failed to restore global proxy: ${it.message}" },
                     )
                 }
                 refreshSslStatusBlocking()
@@ -1112,6 +1306,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                 val res = proxySettingsController.clearGlobalProxy()
                 app.appliedGlobalProxyByApp = false
                 app.appliedGlobalProxyEndpoint = null
+                if (res.isSuccess) {
+                    runCatching { sslRestoreStateStore.clearPreviousGlobalProxy() }
+                }
                 refreshSslStatusBlocking()
                 _sslMessage.value = res.fold(
                     onSuccess = { it },

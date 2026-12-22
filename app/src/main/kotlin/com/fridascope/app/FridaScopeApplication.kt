@@ -5,6 +5,7 @@ import android.util.Log
 import com.fridascope.app.ssl.AndroidProxySettingsController
 import com.fridascope.app.ssl.RootShellRunner
 import com.fridascope.app.ssl.SslCertInstallManager
+import com.fridascope.app.ssl.SslRestoreStateStore
 import com.fridascope.app.ssl.SuRootShellRunner
 import com.fridascope.app.storage.SqlitePayloadStore
 import com.fridascope.engine.TraceEngine
@@ -56,6 +57,10 @@ class FridaScopeApplication : Application() {
         LocalCaStore(File(filesDir, "ssl"))
     }
 
+    val sslRestoreStateStore: SslRestoreStateStore by lazy {
+        SslRestoreStateStore(File(filesDir, "ssl"))
+    }
+
     val rootShellRunner: RootShellRunner by lazy {
         SuRootShellRunner()
     }
@@ -96,4 +101,13 @@ class FridaScopeApplication : Application() {
 
     @Volatile
     var appliedGlobalProxyEndpoint: String? = null
+
+    /**
+     * Broadcast action sent by `pc-cli` / `fridascope-mcp` over ADB after out-of-band
+     * device state mutations (frida-server start/stop, global proxy clear, SSL restore)
+     * so the live Android UI immediately refreshes to match device state.
+     */
+    companion object {
+        const val ACTION_REFRESH_STATE = "com.fridascope.app.action.REFRESH_STATE"
+    }
 }

@@ -330,6 +330,7 @@ class LocalControlClient:
         profiles: list[str] | None = None,
         avoid_root_detection: bool = False,
         capture_network_bodies: bool = True,
+        codeshare_scripts: list[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "package": package.strip(),
@@ -342,6 +343,8 @@ class LocalControlClient:
             payload["device"] = safe_device
         if profiles is not None:
             payload["profiles"] = profiles
+        if codeshare_scripts is not None:
+            payload["codeshare_scripts"] = codeshare_scripts
         return self._request_json("POST", "/traces/start", payload)
 
     def stop_trace(self, session_id: str) -> dict[str, Any]:
@@ -354,17 +357,165 @@ class LocalControlClient:
         *,
         cursor: int = 0,
         limit: int = 100,
+        category: str | None = None,
+        search: str | None = None,
     ) -> dict[str, Any]:
         sid = validate_session_id(session_id)
-        query = urllib.parse.urlencode({"cursor": str(cursor), "limit": str(limit)})
+        params: dict[str, str] = {"cursor": str(cursor), "limit": str(limit)}
+        if category and category.strip():
+            params["category"] = category.strip()
+        if search and search.strip():
+            params["search"] = search.strip()
+        query = urllib.parse.urlencode(params)
         return self._request_json("GET", f"/traces/{sid}/events?{query}")
 
-    def get_report(self, session_id: str) -> dict[str, Any]:
+    def get_report(
+        self,
+        session_id: str,
+        *,
+        include_full_bodies: bool = False,
+    ) -> dict[str, Any]:
         sid = validate_session_id(session_id)
-        return self._request_json("GET", f"/traces/{sid}/report")
+        suffix = "?full_bodies=true" if include_full_bodies else ""
+        return self._request_json("GET", f"/traces/{sid}/report{suffix}")
 
     def list_sessions(self) -> dict[str, Any]:
         return self._request_json("GET", "/sessions")
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        sid = validate_session_id(session_id)
+        return self._request_json("DELETE", f"/sessions/{sid}")
+
+    def pull_standalone_session(
+        self,
+        session_id: str,
+        *,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        sid = validate_session_id(session_id)
+        payload: dict[str, Any] = {"session_id": sid}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/sessions/pull", payload)
+
+    def frida_server_status(
+        self,
+        *,
+        device: str | None = None,
+        port: int = 27042,
+    ) -> dict[str, Any]:
+        params: dict[str, str] = {"port": str(port)}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            params["device"] = safe_device
+        query = urllib.parse.urlencode(params)
+        return self._request_json("GET", f"/frida-server/status?{query}")
+
+    def frida_server_start(
+        self,
+        *,
+        device: str | None = None,
+        port: int = 27042,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"port": int(port)}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/frida-server/start", payload)
+
+    def frida_server_stop(
+        self,
+        *,
+        device: str | None = None,
+        port: int = 27042,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"port": int(port)}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/frida-server/stop", payload)
+
+    def codeshare_recommended(self) -> dict[str, Any]:
+        return self._request_json("GET", "/codeshare/recommended")
+
+    def codeshare_search(self, query: str = "") -> dict[str, Any]:
+        q = urllib.parse.urlencode({"q": query.strip()})
+        return self._request_json("GET", f"/codeshare/search?{q}")
+
+    def codeshare_library(self) -> dict[str, Any]:
+        return self._request_json("GET", "/codeshare/library")
+
+    def codeshare_fetch(self, slug: str, *, enable: bool = True) -> dict[str, Any]:
+        return self._request_json("POST", "/codeshare/fetch", {"slug": slug.strip(), "enable": bool(enable)})
+
+    def codeshare_toggle(self, slug: str, *, enabled: bool) -> dict[str, Any]:
+        return self._request_json("POST", "/codeshare/toggle", {"slug": slug.strip(), "enabled": bool(enabled)})
+
+    def codeshare_delete(self, slug: str) -> dict[str, Any]:
+        q = urllib.parse.urlencode({"slug": slug.strip()})
+        return self._request_json("DELETE", f"/codeshare/library?{q}")
+
+    def ssl_status(self, *, device: str | None = None) -> dict[str, Any]:
+        safe_device = validate_device_serial(device)
+        suffix = f"?{urllib.parse.urlencode({'device': safe_device})}" if safe_device is not None else ""
+        return self._request_json("GET", f"/ssl/status{suffix}")
+
+    def clear_global_proxy(self, *, device: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/ssl/proxy/clear", payload)
+
+    def restore_device_ssl(self, *, device: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/ssl/restore", payload)
+
+    def ssl_install_system(
+        self,
+        *,
+        persist_ksu: bool = True,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"persist_ksu": bool(persist_ksu)}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/ssl/install-system", payload)
+
+    def ssl_stage_der(self, *, device: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/ssl/stage-der", payload)
+
+    def proxy_start(
+        self,
+        *,
+        port: int = 8888,
+        apply_global_proxy: bool = True,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "port": int(port),
+            "apply_global_proxy": bool(apply_global_proxy),
+        }
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/proxy/start", payload)
+
+    def proxy_stop(self, *, device: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        safe_device = validate_device_serial(device)
+        if safe_device is not None:
+            payload["device"] = safe_device
+        return self._request_json("POST", "/proxy/stop", payload)
 
     def _ping_health(self) -> bool:
         try:

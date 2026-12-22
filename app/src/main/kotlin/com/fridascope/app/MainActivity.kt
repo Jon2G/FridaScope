@@ -1,7 +1,10 @@
 package com.fridascope.app
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -126,9 +129,19 @@ private data class DebugAutomationRequest(
 class MainActivity : ComponentActivity() {
     private var openLiveReportSignal by mutableIntStateOf(0)
     private var openScreenSignal by mutableIntStateOf(0)
+    private var externalRefreshSignal by mutableIntStateOf(0)
+    private var hasStartedOnce = false
     private var pendingOpenScreenRoute by mutableStateOf<String?>(null)
     private var debugRequestCounter = 0
     private var debugAutomationRequest by mutableStateOf<DebugAutomationRequest?>(null)
+
+    private val externalRefreshReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == FridaScopeApplication.ACTION_REFRESH_STATE) {
+                externalRefreshSignal += 1
+            }
+        }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -151,11 +164,33 @@ class MainActivity : ComponentActivity() {
                         debugAutomationRequest = debugAutomationRequest,
                         openLiveReportSignal = openLiveReportSignal,
                         openScreenSignal = openScreenSignal,
+                        externalRefreshSignal = externalRefreshSignal,
                         pendingOpenScreenRoute = pendingOpenScreenRoute,
                     )
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(FridaScopeApplication.ACTION_REFRESH_STATE)
+        ContextCompat.registerReceiver(
+            this,
+            externalRefreshReceiver,
+            filter,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        if (hasStartedOnce) {
+            externalRefreshSignal += 1
+        } else {
+            hasStartedOnce = true
+        }
+    }
+
+    override fun onStop() {
+        runCatching { unregisterReceiver(externalRefreshReceiver) }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -247,6 +282,7 @@ private fun FridaScopeApp(
     debugAutomationRequest: DebugAutomationRequest?,
     openLiveReportSignal: Int,
     openScreenSignal: Int,
+    externalRefreshSignal: Int,
     pendingOpenScreenRoute: String?,
     vm: FridaScopeViewModel = viewModel(),
 ) {
@@ -275,6 +311,15 @@ private fun FridaScopeApp(
     LaunchedEffect(openLiveReportSignal) {
         if (openLiveReportSignal > 0) {
             navigateToShellTab(Routes.LIVE_REPORT)
+        }
+    }
+
+    LaunchedEffect(externalRefreshSignal) {
+        if (externalRefreshSignal > 0) {
+            vm.refreshSslStatus()
+            vm.checkServerHealth()
+            vm.refreshSavedSessions()
+            vm.refreshCodeShareLibrary()
         }
     }
 

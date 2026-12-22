@@ -55,6 +55,30 @@ class AndroidProxySettingsController(
         return Result.success("Cleared global http_proxy")
     }
 
+    fun restoreGlobalProxy(originalValue: String?): Result<String> {
+        val normalized = normalizeGlobalProxyValue(originalValue)
+            ?: return clearGlobalProxy()
+        if (!SAFE_PROXY_VALUE_REGEX.matches(normalized)) {
+            return Result.failure(
+                IllegalArgumentException("Refusing to restore unsafe global http_proxy value: $normalized"),
+            )
+        }
+        val result = rootShell.run("settings put global http_proxy '$normalized'", commandTimeoutMs)
+        if (result.timedOut) {
+            return Result.failure(IllegalStateException("Timed out restoring global http_proxy $normalized"))
+        }
+        if (result.exitCode != 0) {
+            val detail = TextBounds.truncate(
+                result.stderr.ifBlank { result.stdout }.ifBlank { "exit code ${result.exitCode}" },
+                200,
+            )
+            return Result.failure(
+                IllegalStateException("Failed to restore global http_proxy $normalized: $detail"),
+            )
+        }
+        return Result.success("Restored global http_proxy to $normalized")
+    }
+
     fun readGlobalProxy(): String? {
         val result = rootShell.run("settings get global http_proxy", commandTimeoutMs)
         if (result.timedOut || result.exitCode != 0) {
@@ -67,6 +91,7 @@ class AndroidProxySettingsController(
         const val MIN_PORT: Int = 1
         const val MAX_PORT: Int = 65_535
         const val DEFAULT_TIMEOUT_MS: Long = 6_000L
+        private val SAFE_PROXY_VALUE_REGEX = Regex("""^[A-Za-z0-9._:\[\]-]{1,128}$""")
 
         fun normalizeGlobalProxyValue(raw: String?): String? {
             if (raw == null) return null

@@ -36,6 +36,24 @@ EXPECTED_TOOL_NAMES = {
     "get_live_events",
     "get_report",
     "list_sessions",
+    "delete_session",
+    "pull_standalone_session",
+    "frida_server_status",
+    "frida_server_start",
+    "frida_server_stop",
+    "codeshare_recommended",
+    "codeshare_search",
+    "codeshare_library",
+    "codeshare_fetch",
+    "codeshare_toggle",
+    "codeshare_delete",
+    "ssl_status",
+    "clear_global_proxy",
+    "restore_device_ssl",
+    "ssl_install_system",
+    "ssl_stage_der",
+    "proxy_start",
+    "proxy_stop",
 }
 
 FORBIDDEN_POLICY_PARAMS = {
@@ -303,8 +321,29 @@ class EmbeddedFakeControlServer:
                         self._send_json(404, {"error": f"Report for session '{sid}' not found"})
                         return
                     self._send_json(200, state.canonical_report(sid))
+                elif path == "/frida-server/status":
+                    self._send_json(200, {"running": True, "loopback_only": True, "bind_address": "127.0.0.1:27042", "details": "ok"})
+                elif path == "/codeshare/recommended":
+                    self._send_json(200, {"scripts": [{"owner": "ravanmalik13", "slug": "bypass-all-root-detection--methods", "title": "Root Helper"}]})
+                elif path == "/codeshare/search":
+                    self._send_json(200, {"scripts": [{"owner": "dzonerzy", "slug": "fridantiroot", "title": "fridantiroot"}]})
+                elif path == "/codeshare/library":
+                    self._send_json(200, {"scripts": []})
+                elif path == "/ssl/status":
+                    self._send_json(200, {"root_available": True, "kernelsu_detected": True, "apex_conscrypt_present": True, "sys_tmpfs_mounted": False, "apex_tmpfs_mounted": False, "ksu_module_present": False, "ksu_cert_files": [], "der_staged": False, "global_http_proxy": None, "details": "clean"})
                 else:
                     self._send_json(404, {"error": f"Unknown path {path}"})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                if path.startswith("/sessions/"):
+                    sid = path.split("/")[2]
+                    self._send_json(200, {"deleted": True, "session_id": sid})
+                elif path == "/codeshare/library":
+                    self._send_json(200, {"scripts": []})
+                else:
+                    self._send_json(404, {"error": f"Unknown DELETE path {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
@@ -343,6 +382,28 @@ class EmbeddedFakeControlServer:
                             "avoid_root_detection": report["avoid_root_detection"],
                         },
                     )
+                elif self.path == "/sessions/pull":
+                    self._send_json(200, state.canonical_report(body.get("session_id", state.active_session_id)))
+                elif self.path == "/frida-server/start":
+                    self._send_json(200, {"running": True, "loopback_only": True, "bind_address": f"127.0.0.1:{body.get('port', 27042)}", "details": "started"})
+                elif self.path == "/frida-server/stop":
+                    self._send_json(200, {"running": False, "loopback_only": False, "bind_address": None, "details": "stopped"})
+                elif self.path == "/codeshare/fetch":
+                    self._send_json(200, {"owner": "dzonerzy", "slug": "fridantiroot", "project_name": "fridantiroot", "source": "console.log(1);", "enabled": bool(body.get("enable", True))})
+                elif self.path == "/codeshare/toggle":
+                    self._send_json(200, {"scripts": []})
+                elif self.path == "/ssl/proxy/clear":
+                    self._send_json(200, {"ok": True, "message": "cleared"})
+                elif self.path == "/ssl/restore":
+                    self._send_json(200, {"root_available": True, "sys_tmpfs_mounted": False, "apex_tmpfs_mounted": False, "ksu_module_present": False, "der_staged": False, "global_http_proxy": None, "details": "restored"})
+                elif self.path == "/ssl/install-system":
+                    self._send_json(200, {"root_available": True, "sys_tmpfs_mounted": True, "apex_tmpfs_mounted": True, "ksu_module_present": True, "ksu_cert_files": ["1a2b3c4d.0"], "der_staged": False, "global_http_proxy": None, "details": "installed"})
+                elif self.path == "/ssl/stage-der":
+                    self._send_json(200, {"root_available": True, "der_staged": True, "details": "staged"})
+                elif self.path == "/proxy/start":
+                    self._send_json(200, {"running": True, "port": int(body.get("port", 8888)), "global_http_proxy": f"127.0.0.1:{body.get('port', 8888)}", "captured_count": 0, "message": "started"})
+                elif self.path == "/proxy/stop":
+                    self._send_json(200, {"running": False, "port": None, "global_http_proxy": None, "captured_count": 3, "message": "stopped"})
                 else:
                     self._send_json(404, {"error": f"Unknown path {self.path}"})
 
@@ -777,3 +838,62 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     assert managed._managed_proc is None
     assert proc.poll() is not None
+
+
+async def test_new_adb_codeshare_ssl_and_session_tools(fake_control_server: EmbeddedFakeControlServer) -> None:
+    client = LocalControlClient(fake_control_server.base_url, auto_start=False)
+    mcp = create_mcp_server(client)
+
+    srv_status = _extract_tool_json_or_text(await mcp.call_tool("frida_server_status", {"port": 27042}))
+    assert srv_status["running"] is True
+    assert srv_status["loopback_only"] is True
+
+    started_srv = _extract_tool_json_or_text(await mcp.call_tool("frida_server_start", {"port": 27042}))
+    assert started_srv["bind_address"] == "127.0.0.1:27042"
+
+    stopped_srv = _extract_tool_json_or_text(await mcp.call_tool("frida_server_stop", {"port": 27042}))
+    assert stopped_srv["running"] is False
+
+    rec = _extract_tool_json_or_text(await mcp.call_tool("codeshare_recommended", {}))
+    assert len(rec["scripts"]) >= 1
+
+    fetched = _extract_tool_json_or_text(
+        await mcp.call_tool("codeshare_fetch", {"slug": "dzonerzy/fridantiroot", "enable": True})
+    )
+    assert fetched["slug"] == "fridantiroot"
+    assert fetched["enabled"] is True
+
+    ssl = _extract_tool_json_or_text(await mcp.call_tool("ssl_status", {}))
+    assert ssl["root_available"] is True
+    assert ssl["sys_tmpfs_mounted"] is False
+
+    cleared = _extract_tool_json_or_text(await mcp.call_tool("clear_global_proxy", {}))
+    assert cleared["ok"] is True
+
+    restored = _extract_tool_json_or_text(await mcp.call_tool("restore_device_ssl", {}))
+    assert restored["apex_tmpfs_mounted"] is False
+
+    installed = _extract_tool_json_or_text(await mcp.call_tool("ssl_install_system", {"persist_ksu": True}))
+    assert installed["sys_tmpfs_mounted"] is True
+    assert installed["apex_tmpfs_mounted"] is True
+
+    staged = _extract_tool_json_or_text(await mcp.call_tool("ssl_stage_der", {}))
+    assert staged["der_staged"] is True
+
+    p_started = _extract_tool_json_or_text(
+        await mcp.call_tool("proxy_start", {"port": 8888, "apply_global_proxy": True})
+    )
+    assert p_started["running"] is True
+    assert p_started["port"] == 8888
+    assert p_started["global_http_proxy"] == "127.0.0.1:8888"
+
+    p_stopped = _extract_tool_json_or_text(await mcp.call_tool("proxy_stop", {}))
+    assert p_stopped["running"] is False
+
+    pulled = _extract_tool_json_or_text(
+        await mcp.call_tool("pull_standalone_session", {"session_id": "sess_mcp_01"})
+    )
+    assert pulled["session_id"] == "sess_mcp_01"
+
+    deleted = _extract_tool_json_or_text(await mcp.call_tool("delete_session", {"session_id": "sess_mcp_01"}))
+    assert deleted["deleted"] is True

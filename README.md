@@ -95,7 +95,36 @@ uv sync
 .\.venv\Scripts\fridascope-mcp.exe --transport stdio
 ```
 
-Available MCP tools: `list_devices`, `list_apps`, `list_api_profiles`, `start_trace`, `stop_trace`, `get_live_events`, `get_report`, and `list_sessions`.
+Available MCP tools: `list_devices`, `list_apps`, `list_api_profiles`, `start_trace`, `stop_trace`, `get_live_events`, `get_report`, `list_sessions`, `delete_session`, `pull_standalone_session`, `frida_server_status`, `frida_server_start`, `frida_server_stop`, `codeshare_recommended`, `codeshare_search`, `codeshare_library`, `codeshare_fetch`, `codeshare_toggle`, `codeshare_delete`, `ssl_status`, `ssl_install_system`, `ssl_stage_der`, `proxy_start`, `proxy_stop`, `clear_global_proxy`, and `restore_device_ssl`.
+
+---
+
+## How to Set Up & Restore SSL Certificates
+
+FridaScope includes a dedicated **SSL** tab to manage a local Certificate Authority (CA) and optional on-device HTTP/HTTPS inspection proxy so you can inspect exact HTTP response codes alongside Frida call stack traces.
+
+### Set Up the Local CA
+
+1. Open **FridaScope → SSL**.
+2. Under **Local CA Certificate**, tap **Create Local CA**. FridaScope generates a private RSA-2048 X.509 v3 CA key pair stored privately inside app storage (the private key is never exported).
+3. Choose where to install the public CA certificate:
+   - **User Store (KeyChain):** Tap **Install to User Store** and follow Android's certificate prompt. Works for apps that trust user-added CAs.
+   - **System / APEX Conscrypt Store (Rooted Android 14–17 / KernelSU):** Tap **Install to System Store**. This places `<hash>.0` into a `tmpfs` overlay over `/system/etc/security/cacerts` and `/apex/com.android.conscrypt/cacerts` (visible immediately to newly launched apps) and optionally persists it via a KernelSU module (`/data/adb/modules/fridascope-ca`).
+     - *KernelSU tip:* If a target app has **Umount Modules** enabled in KernelSU Manager, disable it for that app (or re-tap **Install to System Store** after launching it) so the app sees the APEX Conscrypt overlay.
+   - **External Script Staging (Optional):** Tap **Stage DER (cert-der.crt)** to copy the public DER certificate to `/data/local/tmp/cert-der.crt` (SHA-256 verified) for CodeShare or external Frida scripts. You can also export public **DER** or **PEM (`.0`)** copies to device storage.
+4. Under **Local HTTP/HTTPS Inspection Proxy**, optionally toggle **Auto-apply Android Global HTTP Proxy (Root)** and tap **Start Local Proxy**. While running, FridaScope listens strictly on `127.0.0.1` and correlates proxied HTTP status codes with Frida hook call stack traces.
+
+### Restore Your Device to Its Original SSL & Proxy State
+
+FridaScope tracks every certificate filename it installs and your original `global http_proxy` setting so you can always revert cleanly:
+
+1. Open **FridaScope → SSL** (or run the `restore_device_ssl` MCP tool from your PC).
+2. Tap **Restore Device SSL & Proxy** at the top of the screen and choose:
+   - **Restore Device** — Stops the local proxy, restores your original `global http_proxy` setting (clearing it if it was unset), removes all FridaScope-installed CA certificates from both User and System/APEX stores, deletes the KernelSU module, lazily unmounts FridaScope's `tmpfs` overlays so the stock read-only OS stores return immediately, and deletes `/data/local/tmp/cert-der.crt` (keeps your local CA inside FridaScope so you can re-enable later).
+   - **Restore & Delete CA** — Performs all steps above and also deletes FridaScope's local CA key pair from app storage.
+3. Restart previously open apps (or reboot) so cached in-memory TLS contexts refresh. Verify the top badge shows **`STOCK / CLEAN`** and **System CA Store** shows **`Store: stock ro`**.
+
+> If you only need to clear a leftover proxy setting after closing the app, tap **Clear Global Proxy** (or run the `clear_global_proxy` MCP tool).
 
 ---
 

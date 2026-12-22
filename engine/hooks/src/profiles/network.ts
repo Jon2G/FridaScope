@@ -1343,7 +1343,35 @@ function installHttpUrlConnectionHooks(
         } catch {
           // Observe-only.
         }
-        const code = getResponseCode.call(this);
+        let code: any;
+        try {
+          code = getResponseCode.call(this);
+        } catch (err) {
+          try {
+            const info = extractUrlInfo(this);
+            const { state } = getOrCreateConnState(this);
+            const method = safeStr(this.getRequestMethod(), 16) || state.method;
+            state.url = info.url || state.url;
+            state.host = info.host || state.host;
+            state.method = method;
+            state.durationMs = Math.max(0, Date.now() - state.startMs);
+            const errArgs: Record<string, string> = {
+              url: state.url,
+              host: state.host,
+              method,
+              duration_ms: String(state.durationMs),
+              error: safeStr(err, 256),
+            };
+            attachCallStackArgs(errArgs, state.callStack, state.threadName, state.reqTsMs);
+            if (state.reqHeaders.length > 0) {
+              errArgs.request_headers = state.reqHeaders.join("\n");
+            }
+            emitEvent("network", "HttpURLConnection.getResponseCode", errArgs);
+          } catch {
+            // Observe-only.
+          }
+          throw err;
+        }
         try {
           const info = extractUrlInfo(this);
           const method = safeStr(this.getRequestMethod(), 16);
@@ -1409,34 +1437,107 @@ function installHttpUrlConnectionHooks(
         getResponseCode.implementation = null;
       });
 
-      if (captureBodies && TeeOutputStreamCls !== null && TeeInputStreamCls !== null) {
-        try {
-          const getOutputStream = cls.getOutputStream.overload();
-          getOutputStream.implementation = function () {
+      try {
+        const connectOverload = cls.connect.overload();
+        connectOverload.implementation = function () {
+          try {
+            getOrCreateConnState(this);
+          } catch {
+            // Observe-only.
+          }
+          try {
+            return connectOverload.call(this);
+          } catch (err) {
             try {
-              getOrCreateConnState(this);
+              const info = extractUrlInfo(this);
+              const { state } = getOrCreateConnState(this);
+              const method = safeStr(this.getRequestMethod(), 16) || state.method;
+              state.url = info.url || state.url;
+              state.host = info.host || state.host;
+              state.method = method;
+              state.durationMs = Math.max(0, Date.now() - state.startMs);
+              const errArgs: Record<string, string> = {
+                url: state.url,
+                host: state.host,
+                method,
+                duration_ms: String(state.durationMs),
+                error: safeStr(err, 256),
+              };
+              attachCallStackArgs(errArgs, state.callStack, state.threadName, state.reqTsMs);
+              if (state.reqHeaders.length > 0) {
+                errArgs.request_headers = state.reqHeaders.join("\n");
+              }
+              emitEvent("network", "HttpURLConnection.connect", errArgs);
             } catch {
               // Observe-only.
             }
-            const rawOut = getOutputStream.call(this);
-            if (rawOut === null || rawOut === undefined) return rawOut;
-            try {
-              const { state } = getOrCreateConnState(this);
-              const wrapped = TeeOutputStreamCls.$new();
-              const wrappedId = javaCtx.identityHashCode(wrapped);
-              teeOutMap.set(wrappedId, { delegate: rawOut, connState: state });
-              return wrapped;
-            } catch {
-              return rawOut;
-            }
-          };
-          registerTeardown(() => {
-            getOutputStream.implementation = null;
-          });
-        } catch {
-          // Optional getOutputStream() hook.
-        }
+            throw err;
+          }
+        };
+        registerTeardown(() => {
+          connectOverload.implementation = null;
+        });
+      } catch {
+        // Optional connect() hook.
+      }
 
+      try {
+        const getOutputStream = cls.getOutputStream.overload();
+        getOutputStream.implementation = function () {
+          try {
+            getOrCreateConnState(this);
+          } catch {
+            // Observe-only.
+          }
+          let rawOut: any;
+          try {
+            rawOut = getOutputStream.call(this);
+          } catch (err) {
+            try {
+              const info = extractUrlInfo(this);
+              const { state } = getOrCreateConnState(this);
+              const method = safeStr(this.getRequestMethod(), 16) || state.method;
+              state.url = info.url || state.url;
+              state.host = info.host || state.host;
+              state.method = method;
+              state.durationMs = Math.max(0, Date.now() - state.startMs);
+              const errArgs: Record<string, string> = {
+                url: state.url,
+                host: state.host,
+                method,
+                duration_ms: String(state.durationMs),
+                error: safeStr(err, 256),
+              };
+              attachCallStackArgs(errArgs, state.callStack, state.threadName, state.reqTsMs);
+              if (state.reqHeaders.length > 0) {
+                errArgs.request_headers = state.reqHeaders.join("\n");
+              }
+              emitEvent("network", "HttpURLConnection.getOutputStream", errArgs);
+            } catch {
+              // Observe-only.
+            }
+            throw err;
+          }
+          if (rawOut === null || rawOut === undefined) return rawOut;
+          if (!captureBodies || TeeOutputStreamCls === null) return rawOut;
+          try {
+            const { state } = getOrCreateConnState(this);
+            const wrapped = TeeOutputStreamCls.$new();
+            const wrappedId = javaCtx.identityHashCode(wrapped);
+            teeOutMap.set(wrappedId, { delegate: rawOut, connState: state });
+            return wrapped;
+          } catch {
+            return rawOut;
+          }
+        };
+        registerTeardown(() => {
+          getOutputStream.implementation = null;
+        });
+      } catch {
+        // Optional getOutputStream() hook.
+      }
+
+      if (captureBodies && TeeOutputStreamCls !== null && TeeInputStreamCls !== null) {
         for (const streamMethod of ["getInputStream", "getErrorStream"] as const) {
           try {
             const streamOverload = cls[streamMethod].overload();
@@ -1446,7 +1547,34 @@ function installHttpUrlConnectionHooks(
               } catch {
                 // Observe-only.
               }
-              const rawIn = streamOverload.call(this);
+              let rawIn: any;
+              try {
+                rawIn = streamOverload.call(this);
+              } catch (err) {
+                if (streamMethod === "getInputStream") {
+                  try {
+                    const info = extractUrlInfo(this);
+                    const { state } = getOrCreateConnState(this);
+                    const method = safeStr(this.getRequestMethod(), 16) || state.method;
+                    state.url = info.url || state.url;
+                    state.host = info.host || state.host;
+                    state.method = method;
+                    state.durationMs = Math.max(0, Date.now() - state.startMs);
+                    const errArgs: Record<string, string> = {
+                      url: state.url,
+                      host: state.host,
+                      method,
+                      duration_ms: String(state.durationMs),
+                      error: safeStr(err, 256),
+                    };
+                    attachCallStackArgs(errArgs, state.callStack, state.threadName, state.reqTsMs);
+                    emitEvent("network", "HttpURLConnection.getInputStream", errArgs);
+                  } catch {
+                    // Observe-only.
+                  }
+                }
+                throw err;
+              }
               if (rawIn === null || rawIn === undefined) return rawIn;
               try {
                 const { id, state } = getOrCreateConnState(this);

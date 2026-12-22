@@ -48,6 +48,7 @@ def render_report_markdown(
     dropped_events = int(report.get("dropped_events", 0) or 0)
     avoid_root_detection = bool(report.get("avoid_root_detection", False))
     avoid_root_text = "true" if avoid_root_detection else "false"
+    codeshare_scripts = report.get("codeshare_scripts") or []
 
     total_event_count = sum(int(ev.get("count", 1) or 1) for ev in events if isinstance(ev, Mapping))
 
@@ -65,6 +66,7 @@ def render_report_markdown(
         f"| Stopped At | `{_escape_cell(stopped_at)}` |",
         f"| Profiles | {', '.join(f'`{_escape_cell(p)}`' for p in profiles) if profiles else '_none_'} |",
         f"| Avoid Root Detection | `{avoid_root_text}` |",
+        f"| CodeShare Scripts | {', '.join(f'`{_escape_cell(s)}`' for s in codeshare_scripts) if codeshare_scripts else '_none_'} |",
         f"| Events | {total_event_count} total ({len(events)} unique aggregated rows) |",
         f"| Detections | {len(detections)} |",
         f"| Dropped Events | {dropped_events} |",

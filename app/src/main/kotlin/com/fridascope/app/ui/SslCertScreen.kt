@@ -91,6 +91,7 @@ fun SslCertScreen(
 ) {
     val caInfo by vm.caInfo.collectAsStateWithLifecycle()
     val envStatus by vm.sslEnvStatus.collectAsStateWithLifecycle()
+    val restoreState by vm.sslRestoreState.collectAsStateWithLifecycle()
     val busyAction by vm.sslBusyAction.collectAsStateWithLifecycle()
     val sslMessage by vm.sslMessage.collectAsStateWithLifecycle()
     val proxyState by vm.proxyState.collectAsStateWithLifecycle()
@@ -105,6 +106,7 @@ fun SslCertScreen(
 
     var showReplaceConfirm by remember { mutableStateOf(false) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
+    var showRestoreConfirm by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -271,6 +273,97 @@ fun SslCertScreen(
             }
 
             // =========================================================================
+            // 0. DEVICE STATE & ONE-TAP RESTORE CARD
+            // =========================================================================
+            val hasTrackedUserCerts = restoreState.installedUserCerts.isNotEmpty()
+            val hasTrackedSystemCerts = restoreState.installedSystemCerts.isNotEmpty() ||
+                (envStatus?.detectedKsuCertFiles?.isNotEmpty() == true) ||
+                (envStatus?.isSystemOverlayActive == true) ||
+                (envStatus?.ksuModulePresent == true)
+            val isModified = (envStatus?.isDeviceModified == true) ||
+                hasTrackedUserCerts ||
+                hasTrackedSystemCerts ||
+                restoreState.stagedDerByApp ||
+                activeGlobalHttpProxy != null ||
+                isProxyRunning
+
+            SslCardSurface {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Device SSL State",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FridaColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (isModified) {
+                                "FridaScope modifications detected on device"
+                            } else {
+                                "Device certificate stores and proxy match stock state"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FridaColors.TextMuted,
+                        )
+                    }
+                    SslStatusChip(
+                        text = if (isModified) "MODIFIED" else "STOCK / CLEAN",
+                        color = if (isModified) FridaColors.Warning else FridaColors.Primary,
+                    )
+                }
+
+                val trackedItems = buildList {
+                    if (envStatus?.isSystemOverlayActive == true) add("tmpfs overlay")
+                    if (envStatus?.ksuModulePresent == true) add("KernelSU module")
+                    val sysCount = (restoreState.installedSystemCerts + (envStatus?.detectedKsuCertFiles ?: emptyList())).size
+                    if (sysCount > 0) add("$sysCount system cert(s)")
+                    if (restoreState.installedUserCerts.isNotEmpty()) add("${restoreState.installedUserCerts.size} user cert(s)")
+                    if (envStatus?.derStagingStatus == StagingStatus.STAGED_MATCHED || envStatus?.derStagingStatus == StagingStatus.STALE) {
+                        add("cert-der.crt")
+                    }
+                    if (activeGlobalHttpProxy != null) add("proxy=$activeGlobalHttpProxy")
+                }
+                if (trackedItems.isNotEmpty()) {
+                    Text(
+                        text = "Active: ${trackedItems.joinToString(" · ")}",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FridaColors.Warning,
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { showRestoreConfirm = true },
+                    enabled = !isBusy,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isModified) FridaColors.Warning.copy(alpha = 0.8f) else FridaColors.SurfaceBorder,
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (isModified) FridaColors.Warning else FridaColors.TextPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Restore Device SSL & Proxy",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // =========================================================================
             // 1. LOCAL CA CERTIFICATE CARD
             // =========================================================================
             SslSectionLabel("LOCAL CA CERTIFICATE")
@@ -433,7 +526,7 @@ fun SslCertScreen(
                     }
                     OutlinedButton(
                         onClick = { vm.removeUserStoreCert() },
-                        enabled = !isBusy && caInfo != null && (envStatus?.rootAvailable == true),
+                        enabled = !isBusy && (caInfo != null || hasTrackedUserCerts) && (envStatus?.rootAvailable == true),
                         modifier = Modifier.weight(0.9f),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
@@ -484,6 +577,11 @@ fun SslCertScreen(
                     SslStatusChip(
                         text = if (apexPresent) "APEX Conscrypt" else "Legacy /system",
                         color = if (apexPresent) FridaColors.Secondary else FridaColors.TextMuted,
+                    )
+                    val overlayActive = envStatus?.isSystemOverlayActive == true
+                    SslStatusChip(
+                        text = if (overlayActive) "Overlay: tmpfs" else "Store: stock ro",
+                        color = if (overlayActive) FridaColors.Warning else FridaColors.Primary,
                     )
                 }
 
@@ -551,13 +649,13 @@ fun SslCertScreen(
                     }
                     OutlinedButton(
                         onClick = { vm.removeSystemStoreCert() },
-                        enabled = !isBusy && caInfo != null && (envStatus?.rootAvailable == true),
+                        enabled = !isBusy && (caInfo != null || hasTrackedSystemCerts) && (envStatus?.rootAvailable == true),
                         border = BorderStroke(1.dp, FridaColors.Danger.copy(alpha = 0.6f)),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = FridaColors.Danger),
                         modifier = Modifier.weight(0.95f),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Text("Remove", maxLines = 1)
+                        Text("Remove & Unmount", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
 
@@ -1007,6 +1105,56 @@ fun SslCertScreen(
             dismissButton = {
                 TextButton(onClick = { showRemoveConfirm = false }) {
                     Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (showRestoreConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRestoreConfirm = false },
+            containerColor = FridaColors.Surface,
+            title = {
+                Text(
+                    text = "Restore Device SSL & Proxy?",
+                    color = FridaColors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = "Stops the local proxy, restores Android's original global http_proxy setting, removes all FridaScope-installed CA certificates from User & System/APEX stores, removes the KernelSU module, lazily unmounts FridaScope's tmpfs overlays so the stock read-only OS stores are restored, and deletes /data/local/tmp/cert-der.crt. Restart apps (or reboot) for cached TLS contexts to refresh.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = FridaColors.TextMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestoreConfirm = false
+                        vm.restoreDeviceSslAndProxy(deleteLocalCa = false)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FridaColors.Primary,
+                        contentColor = FridaColors.Background,
+                    ),
+                ) {
+                    Text("Restore Device")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            showRestoreConfirm = false
+                            vm.restoreDeviceSslAndProxy(deleteLocalCa = true)
+                        },
+                    ) {
+                        Text("Restore & Delete CA", color = FridaColors.Danger)
+                    }
+                    TextButton(onClick = { showRestoreConfirm = false }) {
+                        Text("Cancel", color = FridaColors.TextMuted)
+                    }
                 }
             },
         )

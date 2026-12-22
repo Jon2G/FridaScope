@@ -1526,4 +1526,34 @@ class LocalHttpProxyAndCorrelationTest {
         assertEquals("example.com", host)
         assertEquals("/search", path)
     }
+
+    @Test
+    fun failedConnectEmitsProxyExchangeWithErrorDetail() {
+        val ca = LocalCaGenerator.generateCa(commonName = "Failed Connect Test CA")
+        val exchanges = java.util.Collections.synchronizedList(mutableListOf<ProxyHttpExchange>())
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+        val proxy = LocalHttpProxy(
+            caProvider = { ca },
+            onExchange = { exchanges.add(it) },
+            connectTimeoutMs = 1_500,
+        )
+        val proxyPort = proxy.start(port = 0).getOrThrow()
+        try {
+            Socket("127.0.0.1", proxyPort).use { client ->
+                client.soTimeout = 5_000
+                val out = client.getOutputStream()
+                out.write("CONNECT 127.0.0.1:$closedPort HTTP/1.1\r\nHost: 127.0.0.1:$closedPort\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+                val resp = HttpWireCodec.readResponseHead(client.getInputStream())!!
+                assertEquals(502, resp.statusCode)
+            }
+            val ex = exchanges.firstOrNull { it.method == "CONNECT" && it.port == closedPort }
+            assertNotNull(ex, "Expected failed CONNECT exchange to be emitted")
+            assertEquals(502, ex.statusCode)
+            assertTrue(!ex.error.isNullOrBlank() && ex.error!!.contains("Upstream connect failed"))
+        } finally {
+            proxy.stop()
+        }
+    }
 }

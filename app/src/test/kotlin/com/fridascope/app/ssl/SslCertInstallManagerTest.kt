@@ -398,6 +398,9 @@ class SslCertInstallManagerTest {
         assertTrue(cmd.contains("/data/adb/modules/fridascope-ca/system/etc/security/cacerts/$sampleCertName"))
         assertTrue(cmd.contains("/data/adb/modules/fridascope-ca/cacerts/$sampleCertName"))
         assertTrue(cmd.contains("rm -rf '/data/adb/modules/fridascope-ca'"))
+        assertTrue(cmd.contains("umount -l"), "Must lazily unmount tmpfs overlays to restore stock read-only stores")
+        assertTrue(cmd.contains("zygote64"))
+        assertTrue(cmd.contains("webview_zygote"))
 
         val shell = FakeRootShellRunner()
         val manager = SslCertInstallManager(rootShell = shell)
@@ -405,6 +408,81 @@ class SslCertInstallManagerTest {
         assertTrue(result.isSuccess)
         assertEquals(1, shell.commands.size)
         assertEquals(cmd, shell.commands.single())
+    }
+
+    @Test
+    fun restoreManifestAndProxyRestoreAndProbeOverlayFlags() {
+        val tempDir = Files.createTempDirectory("fridascope-restore-state-test").toFile()
+        try {
+            val stateStore = SslRestoreStateStore(tempDir)
+            assertTrue(stateStore.load().installedSystemCerts.isEmpty())
+
+            stateStore.recordUserCertInstalled("11111111.0")
+            stateStore.recordSystemCertInstalled("22222222.0", mountedTmpfsByApp = true)
+            stateStore.setStagedDerByApp(true)
+            stateStore.recordPreviousGlobalProxyIfUnset("10.0.0.5:8080")
+            // Recording again must NOT overwrite the original saved proxy
+            stateStore.recordPreviousGlobalProxyIfUnset("127.0.0.1:8888")
+
+            val reloaded = SslRestoreStateStore(tempDir).load()
+            assertEquals(setOf("11111111.0"), reloaded.installedUserCerts)
+            assertEquals(setOf("22222222.0"), reloaded.installedSystemCerts)
+            assertTrue(reloaded.stagedDerByApp)
+            assertTrue(reloaded.systemTmpfsMountedByApp)
+            assertTrue(reloaded.hasRecordedPreviousProxy)
+            assertEquals("10.0.0.5:8080", reloaded.previousGlobalHttpProxy)
+
+            // Probe parses tmpfs mount flags & KSU cert list cleanly
+            val probeStdout = """
+                ROOT=1
+                KSU=1
+                APEX_PRESENT=1
+                SYS_TMPFS=1
+                APEX_TMPFS=1
+                KSU_MODULE_PRESENT=1
+                KSU_CERT_FILES=22222222.0,33333333.0
+                APEX_CERT_SHA=$samplePemSha
+                SYS_CERT_SHA=$samplePemSha
+                KSU_CERT_SHA=$samplePemSha
+                KSU_MODULE_EXISTS=1
+                USER_CERT_SHA=MISSING
+                DER_STAGED_SHA=MISSING
+            """.trimIndent()
+            val status = SslCertInstallManager.parseSystemAndStagingProbe(
+                stdout = probeStdout,
+                expectedDerSha256Hex = sampleDerSha,
+                expectedPemSha256Hex = samplePemSha,
+                expectedCertFileName = "22222222.0",
+            )
+            assertTrue(status.isSystemOverlayActive)
+            assertTrue(status.isDeviceModified)
+            assertTrue(status.ksuModulePresent)
+            assertEquals(listOf("22222222.0", "33333333.0"), status.detectedKsuCertFiles)
+
+            // Proxy restore restores exact original value, or clears when original was null
+            val shell = FakeRootShellRunner()
+            val proxyCtrl = AndroidProxySettingsController(rootShell = shell)
+            assertTrue(proxyCtrl.restoreGlobalProxy("10.0.0.5:8080").isSuccess)
+            assertEquals("settings put global http_proxy '10.0.0.5:8080'", shell.commands.last())
+            assertTrue(proxyCtrl.restoreGlobalProxy(null).isSuccess)
+            assertEquals("settings put global http_proxy :0 && settings delete global http_proxy", shell.commands.last())
+            assertTrue(proxyCtrl.restoreGlobalProxy("bad; id").isFailure)
+
+            // Clearing tracked state resets cleanly
+            stateStore.clearUserCerts(listOf("11111111.0"))
+            stateStore.clearSystemCerts(listOf("22222222.0"), unmountedOverlay = true)
+            stateStore.setStagedDerByApp(false)
+            stateStore.clearPreviousGlobalProxy()
+            val cleared = stateStore.load()
+            assertTrue(cleared.installedUserCerts.isEmpty())
+            assertTrue(cleared.installedSystemCerts.isEmpty())
+            assertFalse(cleared.stagedDerByApp)
+            assertFalse(cleared.systemTmpfsMountedByApp)
+            assertFalse(cleared.hasRecordedPreviousProxy)
+            assertNull(cleared.previousGlobalHttpProxy)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     // -------------------------------------------------------------------------

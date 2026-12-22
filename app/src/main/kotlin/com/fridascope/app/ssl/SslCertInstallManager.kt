@@ -40,7 +40,26 @@ data class SslEnvironmentStatus(
     val derStagingStatus: StagingStatus,
     val derStagingDetail: String,
     val activeGlobalHttpProxy: String? = null,
-)
+    val systemTmpfsMounted: Boolean = false,
+    val apexTmpfsMounted: Boolean = false,
+    val ksuModulePresent: Boolean = false,
+    val detectedKsuCertFiles: List<String> = emptyList(),
+) {
+    val isSystemOverlayActive: Boolean
+        get() = systemTmpfsMounted || apexTmpfsMounted
+
+    val isDeviceModified: Boolean
+        get() = isSystemOverlayActive ||
+            ksuModulePresent ||
+            systemPersistentModuleInstalled ||
+            userStoreStatus == CertStoreStatus.INSTALLED ||
+            userStoreStatus == CertStoreStatus.STALE ||
+            systemStoreStatus == CertStoreStatus.INSTALLED ||
+            systemStoreStatus == CertStoreStatus.INSTALLED_PERSISTENT ||
+            systemStoreStatus == CertStoreStatus.STALE ||
+            derStagingStatus == StagingStatus.STAGED_MATCHED ||
+            derStagingStatus == StagingStatus.STALE
+}
 
 data class UserInstallIntentSpec(
     val displayName: String,
@@ -94,6 +113,60 @@ class SslCertInstallManager(
 
     fun buildSystemRemoveCommand(certFileName: String): String =
         Companion.buildSystemRemoveCommand(certFileName)
+
+    fun buildSystemRestoreCommand(
+        certFileNames: Collection<String>,
+        unmountOverlay: Boolean = true,
+    ): String = Companion.buildSystemRestoreCommand(certFileNames, unmountOverlay)
+
+    fun removeAndRestoreSystemStore(
+        certFileNames: Collection<String>,
+        unmountOverlay: Boolean = true,
+    ): Result<String> {
+        val validated = runCatching {
+            certFileNames.map { requireValidCertFileName(it) }.distinct()
+        }.getOrElse { return Result.failure(it) }
+        val cmd = buildSystemRestoreCommand(validated, unmountOverlay = unmountOverlay)
+        val result = rootShell.run(cmd, INSTALL_TIMEOUT_MS)
+        val label = if (validated.isEmpty()) "system/APEX overlay" else validated.joinToString(", ")
+        return checkShellResult(
+            result = result,
+            actionDescription = "restore system/APEX CA store ($label)",
+            successMessage = if (unmountOverlay) {
+                "Restored system/APEX Conscrypt store to stock read-only state and removed KernelSU module"
+            } else {
+                "Removed $label from system/APEX Conscrypt store"
+            },
+        )
+    }
+
+    fun removeMultipleFromUserStoreRoot(certFileNames: Collection<String>): Result<String> {
+        val validated = runCatching {
+            certFileNames.map { requireValidCertFileName(it) }.distinct()
+        }.getOrElse { return Result.failure(it) }
+        if (validated.isEmpty()) {
+            return Result.success("No tracked user CA certificates to remove")
+        }
+        val targets = validated.joinToString(" ") { "'$USER_CACERTS_ADDED_DIR/$it'" }
+        val result = rootShell.run("rm -f $targets", commandTimeoutMs)
+        return checkShellResult(
+            result = result,
+            actionDescription = "remove user CA(s) ${validated.joinToString(", ")}",
+            successMessage = "Removed ${validated.joinToString(", ")} from Android user store",
+        )
+    }
+
+    fun removeStagedArtifacts(): Result<String> {
+        val result = rootShell.run(
+            "rm -f '$STAGED_DER_PATH' '$TEMP_STAGE_PEM_PATH' && rm -rf '$STAGING_TMP_DIR'",
+            commandTimeoutMs,
+        )
+        return checkShellResult(
+            result = result,
+            actionDescription = "remove staged SSL artifacts",
+            successMessage = "Removed $STAGED_DER_PATH and temporary staging files",
+        )
+    }
 
     fun buildEnvironmentProbeCommand(certFileName: String?): String =
         Companion.buildEnvironmentProbeCommand(certFileName)
@@ -572,22 +645,33 @@ class SslCertInstallManager(
         /**
          * Builds the command removing `<hash>.0` from PID 1's APEX Conscrypt & system CA stores,
          * temporary staging directory, and KernelSU persistence module (removing the module
-         * directory completely when no `.0` certs remain).
+         * directory completely and lazily unmounting the `tmpfs` overlays when no `.0` certs remain).
          */
-        fun buildSystemRemoveCommand(certFileName: String): String {
-            val safeCertName = requireValidCertFileName(certFileName)
-            val pid1RemoveScript = buildString {
-                append("rm -f ")
-                append("'$APEX_CONSCRYPT_CACERTS/$safeCertName' ")
-                append("'$SYSTEM_CACERTS/$safeCertName' ")
-                append("'$STAGING_TMP_DIR/$safeCertName' ")
-                append("2>/dev/null || true")
-            }
-            val wrappedPid1 = wrapInPid1MountNamespace(pid1RemoveScript)
+        fun buildSystemRemoveCommand(certFileName: String): String =
+            buildSystemRestoreCommand(
+                certFileNames = listOf(requireValidCertFileName(certFileName)),
+                unmountOverlay = true,
+            )
+
+        /**
+         * Builds the command removing one or more `<hash>.0` certs from PID 1's APEX Conscrypt
+         * & system CA stores, temporary staging directory, and KernelSU persistence module.
+         * When [unmountOverlay] is true and no FridaScope `.0` certs remain in the module,
+         * lazily unmounts `tmpfs` overlays from `/apex/com.android.conscrypt/cacerts` and
+         * `/system/etc/security/cacerts` in PID 1 plus `zygote`/`zygote64`/`webview_zygote`
+         * and their children so the stock read-only OS certificate stores are immediately visible again.
+         */
+        fun buildSystemRestoreCommand(
+            certFileNames: Collection<String>,
+            unmountOverlay: Boolean = true,
+        ): String {
+            val safeNames = certFileNames.map { requireValidCertFileName(it) }.distinct()
             val ksuCleanup = buildString {
-                appendLine("rm -f '$KSU_MODULE_SYSTEM_CACERTS/$safeCertName' '$KSU_MODULE_LEGACY_CACERTS/$safeCertName' 2>/dev/null || true")
+                for (name in safeNames) {
+                    appendLine("rm -f '$KSU_MODULE_SYSTEM_CACERTS/$name' '$KSU_MODULE_LEGACY_CACERTS/$name' 2>/dev/null || true")
+                }
+                appendLine("HAS_CERTS=0")
                 appendLine("if [ -d '$KSU_MODULE_DIR' ]; then")
-                appendLine("  HAS_CERTS=0")
                 appendLine("  for f in '$KSU_MODULE_SYSTEM_CACERTS'/*.0 '$KSU_MODULE_LEGACY_CACERTS'/*.0; do")
                 appendLine("    if [ -f \"\$f\" ]; then HAS_CERTS=1; break; fi")
                 appendLine("  done")
@@ -596,7 +680,54 @@ class SslCertInstallManager(
                 appendLine("  fi")
                 append("fi")
             }
-            return "$wrappedPid1 && $ksuCleanup"
+
+            val pid1RemoveScript = buildString {
+                val rmTargets = safeNames.flatMap { name ->
+                    listOf(
+                        "'$APEX_CONSCRYPT_CACERTS/$name'",
+                        "'$SYSTEM_CACERTS/$name'",
+                        "'$STAGING_TMP_DIR/$name'",
+                    )
+                }
+                if (rmTargets.isNotEmpty()) {
+                    appendLine("rm -f ${rmTargets.joinToString(" ")} 2>/dev/null || true")
+                }
+                append("rm -rf '$STAGING_TMP_DIR' 2>/dev/null || true")
+            }
+            val wrappedPid1Remove = wrapInPid1MountNamespace(pid1RemoveScript)
+
+            if (!unmountOverlay) {
+                return "$wrappedPid1Remove && $ksuCleanup"
+            }
+
+            val pid1UnmountScript = buildString {
+                appendLine("SYS_DIR='$SYSTEM_CACERTS'")
+                appendLine("APEX_DIR='$APEX_CONSCRYPT_CACERTS'")
+                appendLine("if [ -d \"\$APEX_DIR\" ]; then")
+                appendLine("  for ZNAME in zygote zygote64 webview_zygote; do")
+                appendLine("    for ZPID in \$(pidof \"\$ZNAME\" 2>/dev/null || true); do")
+                appendLine("      if [ -r \"/proc/\$ZPID/ns/mnt\" ] && grep -q \" \$APEX_DIR tmpfs \" \"/proc/\$ZPID/mounts\" 2>/dev/null; then")
+                appendLine("        nsenter --mount=\"/proc/\$ZPID/ns/mnt\" -- umount -l \"\$APEX_DIR\" 2>/dev/null || true")
+                appendLine("      fi")
+                appendLine("      (ps -A -o pid=,ppid= 2>/dev/null || ps -o pid,ppid 2>/dev/null) | while read -r CPID CPPID; do")
+                appendLine("        if [ \"\$CPPID\" = \"\$ZPID\" ] && [ -r \"/proc/\$CPID/ns/mnt\" ]; then")
+                appendLine("          if grep -q \" \$APEX_DIR tmpfs \" \"/proc/\$CPID/mounts\" 2>/dev/null; then")
+                appendLine("            nsenter --mount=\"/proc/\$CPID/ns/mnt\" -- umount -l \"\$APEX_DIR\" 2>/dev/null || true")
+                appendLine("          fi")
+                appendLine("        fi")
+                appendLine("      done")
+                appendLine("    done")
+                appendLine("  done")
+                appendLine("  if grep -q \" \$APEX_DIR tmpfs \" /proc/mounts 2>/dev/null; then")
+                appendLine("    umount -l \"\$APEX_DIR\" 2>/dev/null || true")
+                appendLine("  fi")
+                appendLine("fi")
+                appendLine("if grep -q \" \$SYS_DIR tmpfs \" /proc/mounts 2>/dev/null; then")
+                appendLine("  umount -l \"\$SYS_DIR\" 2>/dev/null || true")
+                append("fi")
+            }
+            val wrappedPid1Unmount = wrapInPid1MountNamespace(pid1UnmountScript)
+            return "$wrappedPid1Remove && $ksuCleanup && if [ \"\$HAS_CERTS\" = \"0\" ]; then $wrappedPid1Unmount; fi"
         }
 
         /**
@@ -607,6 +738,8 @@ class SslCertInstallManager(
             val safeCertName = certFileName?.let { requireValidCertFileName(it) }
             val pid1ProbeScript = buildString {
                 appendLine("if [ -d '$APEX_CONSCRYPT_CACERTS' ]; then echo 'APEX_PRESENT=1'; else echo 'APEX_PRESENT=0'; fi")
+                appendLine("if grep -q ' $SYSTEM_CACERTS tmpfs ' /proc/mounts 2>/dev/null; then echo 'SYS_TMPFS=1'; else echo 'SYS_TMPFS=0'; fi")
+                appendLine("if grep -q ' $APEX_CONSCRYPT_CACERTS tmpfs ' /proc/mounts 2>/dev/null; then echo 'APEX_TMPFS=1'; else echo 'APEX_TMPFS=0'; fi")
                 if (safeCertName != null) {
                     appendLine(
                         "if [ -f '$APEX_CONSCRYPT_CACERTS/$safeCertName' ]; then " +
@@ -629,6 +762,16 @@ class SslCertInstallManager(
                         "echo 'KSU=1'; else echo 'KSU=0'; fi",
                 )
                 appendLine(wrappedPid1)
+                appendLine(
+                    "if [ -d '$KSU_MODULE_DIR' ]; then " +
+                        "echo 'KSU_MODULE_PRESENT=1'; " +
+                        "KSU_FILES=\"\"; " +
+                        "for f in '$KSU_MODULE_SYSTEM_CACERTS'/*.0 '$KSU_MODULE_LEGACY_CACERTS'/*.0; do " +
+                        "[ -f \"\$f\" ] && KSU_FILES=\"\${KSU_FILES}\${KSU_FILES:+,}\$(basename \"\$f\")\"; " +
+                        "done; " +
+                        "echo \"KSU_CERT_FILES=\$KSU_FILES\"; " +
+                        "else echo 'KSU_MODULE_PRESENT=0'; echo 'KSU_CERT_FILES='; fi",
+                )
                 if (safeCertName != null) {
                     appendLine(
                         "if [ -f '$KSU_MODULE_SYSTEM_CACERTS/$safeCertName' ]; then " +
@@ -694,6 +837,15 @@ class SslCertInstallManager(
 
             val ksuDetected = fields["KSU"] == "1"
             val apexPresent = fields["APEX_PRESENT"] == "1"
+            val systemTmpfsMounted = fields["SYS_TMPFS"] == "1"
+            val apexTmpfsMounted = fields["APEX_TMPFS"] == "1"
+            val ksuModulePresent = fields["KSU_MODULE_PRESENT"] == "1"
+            val detectedKsuCertFiles = fields["KSU_CERT_FILES"]
+                ?.split(',')
+                ?.map { it.trim() }
+                ?.filter { isValidCertFileName(it) }
+                ?.distinct()
+                ?: emptyList()
             val apexSha = extractSha256Token(fields["APEX_CERT_SHA"])
             val sysSha = extractSha256Token(fields["SYS_CERT_SHA"])
             val ksuSha = extractSha256Token(fields["KSU_CERT_SHA"])
@@ -776,6 +928,10 @@ class SslCertInstallManager(
                 derStagingStatus = derStatus,
                 derStagingDetail = derDetail,
                 activeGlobalHttpProxy = activeProxy,
+                systemTmpfsMounted = systemTmpfsMounted,
+                apexTmpfsMounted = apexTmpfsMounted,
+                ksuModulePresent = ksuModulePresent,
+                detectedKsuCertFiles = detectedKsuCertFiles,
             )
         }
 

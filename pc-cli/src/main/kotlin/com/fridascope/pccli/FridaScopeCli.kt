@@ -1,6 +1,8 @@
 package com.fridascope.pccli
 
 import com.fridascope.engine.TraceEngine
+import com.fridascope.engine.codeshare.CodeShareClient
+import com.fridascope.engine.codeshare.CodeShareStore
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.EngineSnapshot
@@ -9,6 +11,7 @@ import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.InMemoryPayloadStore
 import com.fridascope.engine.persistence.SessionStore
+import com.fridascope.engine.ssl.LocalCaStore
 import com.fridascope.engine.text.EngineLogger
 import com.fridascope.engine.transport.FridaTransport
 import com.fridascope.engine.transport.JniFridaTransport
@@ -254,6 +257,7 @@ class FridaScopeCli(
         var avoidRootDetection = false
         var captureNetworkBodies = true
         var includeFullBodies = false
+        val codeShareSlugs = ArrayList<String>()
         var quiet = false
 
         var i = 0
@@ -322,6 +326,10 @@ class FridaScopeCli(
                 "--full-bodies" -> {
                     includeFullBodies = true
                     i += 1
+                }
+                "--codeshare" -> {
+                    codeShareSlugs.add(nextValue(args, i, arg).trim())
+                    i += 2
                 }
                 "--quiet" -> {
                     quiet = true
@@ -453,6 +461,12 @@ class FridaScopeCli(
         }
 
         try {
+            val codeShareClient = CodeShareClient()
+            val resolvedCodeShare = codeShareSlugs.map { raw ->
+                codeShareClient.fetchProject(raw).getOrElse { err ->
+                    throw IllegalArgumentException("Failed to load CodeShare script '$raw': ${err.message}")
+                }
+            }
             val startResult = engine.startTrace(
                 packageName = targetPackage,
                 attachMode = attachMode,
@@ -460,6 +474,7 @@ class FridaScopeCli(
                 address = address,
                 avoidRootDetection = avoidRootDetection,
                 captureNetworkBodies = captureNetworkBodies,
+                codeShareScripts = resolvedCodeShare,
             )
             if (startResult.isFailure) {
                 val cause = startResult.exceptionOrNull()
@@ -671,6 +686,9 @@ class FridaScopeCli(
         LocalControlServer.validateLoopbackHost(host)
 
         val store = SessionStore(sessionsDir)
+        val payloadStore = InMemoryPayloadStore()
+        val codeShareStore = CodeShareStore(File(sessionsDir.parentFile ?: sessionsDir, "codeshare"))
+        val localCaStore = LocalCaStore(File(sessionsDir.parentFile ?: sessionsDir, "ssl"))
         val engineLogger = EngineLogger { level, tag, msg ->
             errLine("[$level][$tag] $msg")
         }
@@ -680,6 +698,7 @@ class FridaScopeCli(
             logger = engineLogger,
             mode = mode,
             sessionStore = store,
+            payloadStore = payloadStore,
         )
 
         val server = LocalControlServer(
@@ -691,6 +710,8 @@ class FridaScopeCli(
             fridaPort = fridaPort,
             directLoopback = directLoopback,
             mode = mode,
+            codeShareStore = codeShareStore,
+            localCaStore = localCaStore,
         )
 
         val stopLatch = CountDownLatch(1)

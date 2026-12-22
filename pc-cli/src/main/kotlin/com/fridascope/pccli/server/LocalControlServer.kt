@@ -1,6 +1,11 @@
 package com.fridascope.pccli.server
 
 import com.fridascope.engine.TraceEngine
+import com.fridascope.engine.codeshare.CachedCodeShareScript
+import com.fridascope.engine.codeshare.CodeShareCatalog
+import com.fridascope.engine.codeshare.CodeShareClient
+import com.fridascope.engine.codeshare.CodeShareStore
+import com.fridascope.engine.codeshare.CodeShareSummary
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.EngineSnapshot
@@ -8,12 +13,17 @@ import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.SessionSummary
 import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
+import com.fridascope.engine.proxy.LocalHttpProxy
+import com.fridascope.engine.ssl.LocalCaGenerator
+import com.fridascope.engine.ssl.LocalCaStore
 import com.fridascope.engine.text.TextBounds
 import com.fridascope.pccli.adb.AdbClient
 import com.fridascope.pccli.adb.AdbDevice
 import com.fridascope.pccli.adb.AdbException
 import com.fridascope.pccli.adb.AdbForwardHandle
 import com.fridascope.pccli.adb.DeviceApp
+import com.fridascope.pccli.adb.DeviceSslStatus
+import com.fridascope.pccli.adb.FridaServerStatus
 import com.fridascope.pccli.adb.PackageFilter
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -80,6 +90,8 @@ data class StartTraceRequest(
     val avoidRootDetection: Boolean = false,
     @SerialName("capture_network_bodies")
     val captureNetworkBodies: Boolean = true,
+    @SerialName("codeshare_scripts")
+    val codeShareScripts: List<String>? = null,
 )
 
 @Serializable
@@ -90,6 +102,87 @@ data class StartTraceResponse(
     val status: String,
     @SerialName("avoid_root_detection")
     val avoidRootDetection: Boolean = false,
+    @SerialName("codeshare_scripts")
+    val codeShareScripts: List<String> = emptyList(),
+)
+
+@Serializable
+data class DevicePortRequest(
+    val device: String? = null,
+    val port: Int = AdbClient.DEFAULT_FRIDA_PORT,
+)
+
+@Serializable
+data class DeviceOnlyRequest(
+    val device: String? = null,
+)
+
+@Serializable
+data class PullSessionRequest(
+    @SerialName("session_id")
+    val sessionId: String,
+    val device: String? = null,
+)
+
+@Serializable
+data class DeleteSessionResponse(
+    val deleted: Boolean,
+    @SerialName("session_id")
+    val sessionId: String,
+)
+
+@Serializable
+data class CodeShareSummaryListResponse(
+    val scripts: List<CodeShareSummary>,
+)
+
+@Serializable
+data class CodeShareLibraryResponse(
+    val scripts: List<CachedCodeShareScript>,
+)
+
+@Serializable
+data class CodeShareFetchRequest(
+    val slug: String,
+    val enable: Boolean = true,
+)
+
+@Serializable
+data class CodeShareToggleRequest(
+    val slug: String,
+    val enabled: Boolean,
+)
+
+@Serializable
+data class SimpleActionResponse(
+    val ok: Boolean,
+    val message: String,
+)
+
+@Serializable
+data class SslInstallSystemRequest(
+    val device: String? = null,
+    @SerialName("persist_ksu")
+    val persistKsu: Boolean = true,
+)
+
+@Serializable
+data class ProxyStartRequest(
+    val device: String? = null,
+    val port: Int = 8888,
+    @SerialName("apply_global_proxy")
+    val applyGlobalProxy: Boolean = true,
+)
+
+@Serializable
+data class ProxyStatusResponse(
+    val running: Boolean,
+    val port: Int? = null,
+    @SerialName("global_http_proxy")
+    val globalHttpProxy: String? = null,
+    @SerialName("captured_count")
+    val capturedCount: Long = 0,
+    val message: String = "",
 )
 
 @Serializable
@@ -191,6 +284,9 @@ class LocalControlServer(
     private val mode: String = if (directLoopback) "standalone" else "pc",
     private val maxLogEntries: Int = MAX_LOG_ENTRIES,
     private val maxTrackedSessions: Int = MAX_TRACKED_SESSIONS,
+    private val codeShareClient: CodeShareClient = CodeShareClient(),
+    private val codeShareStore: CodeShareStore? = null,
+    private val localCaStore: LocalCaStore? = null,
 ) : AutoCloseable {
     companion object {
         const val DEFAULT_HOST = "127.0.0.1"
@@ -203,6 +299,7 @@ class LocalControlServer(
         private val VALID_SESSION_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,64}$""")
         private val TRACES_EVENTS_REGEX = Regex("""^/traces/([^/]+)/events$""")
         private val TRACES_REPORT_REGEX = Regex("""^/traces/([^/]+)/report$""")
+        private val SESSION_ITEM_REGEX = Regex("""^/sessions/([^/]+)$""")
 
         fun validateLoopbackHost(rawHost: String): InetAddress {
             val normalized = rawHost.trim().lowercase(Locale.US)
@@ -298,8 +395,31 @@ class LocalControlServer(
             }
         }
 
-        fun poll(cursor: Long, limit: Int): LiveEventsResponse = synchronized(lock) {
-            val matching = entries.filter { it.seq > cursor }
+        fun poll(
+            cursor: Long,
+            limit: Int,
+            category: String? = null,
+            search: String? = null,
+        ): LiveEventsResponse = synchronized(lock) {
+            val catFilter = category?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val queryFilter = search?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val matching = entries.filter { entry ->
+                if (entry.seq <= cursor) return@filter false
+                val ev = entry.event
+                if (catFilter != null && !ev.category.equals(catFilter, ignoreCase = true)) {
+                    return@filter false
+                }
+                if (queryFilter != null) {
+                    val inMeta = ev.category.lowercase(Locale.US).contains(queryFilter) ||
+                        ev.api.lowercase(Locale.US).contains(queryFilter)
+                    val inArgs = ev.args.entries.any { (k, v) ->
+                        k.lowercase(Locale.US).contains(queryFilter) ||
+                            v.lowercase(Locale.US).contains(queryFilter)
+                    }
+                    if (!inMeta && !inArgs) return@filter false
+                }
+                true
+            }
             val page = matching.take(limit)
             val hasMore = matching.size > limit
             val nextCursor = page.lastOrNull()?.seq ?: cursor
@@ -333,6 +453,18 @@ class LocalControlServer(
 
     @Volatile
     private var activeForward: AdbForwardHandle? = null
+
+    @Volatile
+    private var activeReverse: AdbForwardHandle? = null
+
+    @Volatile
+    private var activeProxy: LocalHttpProxy? = null
+
+    @Volatile
+    private var activeProxyDevice: String? = null
+
+    @Volatile
+    private var activeProxyAppliedGlobal: Boolean = false
 
     @Volatile
     private var httpServer: HttpServer? = null
@@ -406,6 +538,15 @@ class LocalControlServer(
             runCatching { activeForward?.close() }
             activeForward = null
             activeSessionId = null
+            runCatching { activeProxy?.stop() }
+            activeProxy = null
+            runCatching { activeReverse?.close() }
+            activeReverse = null
+            if (activeProxyAppliedGlobal && activeProxyDevice != null) {
+                runCatching { adbClient?.clearGlobalProxy(activeProxyDevice!!) }
+            }
+            activeProxyAppliedGlobal = false
+            activeProxyDevice = null
         }
 
         runCatching { observerJob?.cancel() }
@@ -461,6 +602,83 @@ class LocalControlServer(
                     if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
                     handleSessions(exchange)
                 }
+                path == "/sessions/pull" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handlePullSession(exchange)
+                }
+                path == "/frida-server/status" -> {
+                    if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
+                    handleFridaServerStatus(exchange, query)
+                }
+                path == "/frida-server/start" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleFridaServerStart(exchange)
+                }
+                path == "/frida-server/stop" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleFridaServerStop(exchange)
+                }
+                path == "/codeshare/recommended" -> {
+                    if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
+                    sendJson(exchange, 200, responseJson.encodeToString(CodeShareSummaryListResponse(CodeShareCatalog.RECOMMENDED)))
+                }
+                path == "/codeshare/search" -> {
+                    if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
+                    val q = query["q"] ?: query["query"] ?: ""
+                    val list = codeShareClient.search(q).getOrThrow()
+                    sendJson(exchange, 200, responseJson.encodeToString(CodeShareSummaryListResponse(list)))
+                }
+                path == "/codeshare/library" -> {
+                    when (method) {
+                        "GET" -> {
+                            val list = codeShareStore?.listScripts() ?: emptyList()
+                            sendJson(exchange, 200, responseJson.encodeToString(CodeShareLibraryResponse(list)))
+                        }
+                        "DELETE" -> {
+                            val slug = query["slug"]?.trim().orEmpty()
+                            require(slug.isNotEmpty()) { "Missing required query parameter 'slug'" }
+                            val list = codeShareStore?.deleteScript(slug) ?: emptyList()
+                            sendJson(exchange, 200, responseJson.encodeToString(CodeShareLibraryResponse(list)))
+                        }
+                        else -> sendMethodNotAllowed(exchange, "GET, DELETE")
+                    }
+                }
+                path == "/codeshare/fetch" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleCodeShareFetch(exchange)
+                }
+                path == "/codeshare/toggle" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleCodeShareToggle(exchange)
+                }
+                path == "/ssl/status" -> {
+                    if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
+                    handleSslStatus(exchange, query)
+                }
+                path == "/ssl/install-system" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleSslInstallSystem(exchange)
+                }
+                path == "/ssl/stage-der" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleSslStageDer(exchange)
+                }
+                path == "/ssl/proxy/clear" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleClearGlobalProxy(exchange)
+                }
+                path == "/ssl/restore" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleRestoreDeviceSsl(exchange)
+                }
+                path == "/proxy/start" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleProxyStart(exchange)
+                }
+                path == "/proxy/stop" -> {
+                    if (method != "POST") return sendMethodNotAllowed(exchange, "POST")
+                    handleProxyStop(exchange)
+                }
                 else -> {
                     val eventsMatch = TRACES_EVENTS_REGEX.matchEntire(path)
                     if (eventsMatch != null) {
@@ -471,7 +689,13 @@ class LocalControlServer(
                     val reportMatch = TRACES_REPORT_REGEX.matchEntire(path)
                     if (reportMatch != null) {
                         if (method != "GET") return sendMethodNotAllowed(exchange, "GET")
-                        handleGetReport(exchange, urlDecode(reportMatch.groupValues[1]))
+                        handleGetReport(exchange, urlDecode(reportMatch.groupValues[1]), query)
+                        return
+                    }
+                    val sessionMatch = SESSION_ITEM_REGEX.matchEntire(path)
+                    if (sessionMatch != null) {
+                        if (method != "DELETE") return sendMethodNotAllowed(exchange, "DELETE")
+                        handleDeleteSession(exchange, urlDecode(sessionMatch.groupValues[1]))
                         return
                     }
                     sendError(exchange, 404, "Unknown endpoint: $method $path")
@@ -608,6 +832,8 @@ class LocalControlServer(
                 forward.loopbackAddress
             }
 
+            val resolvedCodeShare = resolveRequestedCodeShareScripts(req.codeShareScripts)
+
             val startResult = engine.startTrace(
                 packageName = pkg,
                 attachMode = attachMode,
@@ -615,6 +841,7 @@ class LocalControlServer(
                 address = address,
                 avoidRootDetection = req.avoidRootDetection,
                 captureNetworkBodies = req.captureNetworkBodies,
+                codeShareScripts = resolvedCodeShare,
             )
 
             if (startResult.isFailure) {
@@ -639,6 +866,7 @@ class LocalControlServer(
                 pid = snapshot.pid,
                 status = snapshot.status.name,
                 avoidRootDetection = snapshot.avoidRootDetection,
+                codeShareScripts = snapshot.codeShareScripts,
             )
         }
 
@@ -673,6 +901,7 @@ class LocalControlServer(
                 return
             }
 
+            val traceSerial = activeForward?.serial ?: defaultDeviceSerial
             val report = engine.stopTrace()
             val afterSnapshot = engine.state.value
             getOrCreateSessionLog(activeId).syncFromSnapshot(afterSnapshot)
@@ -684,6 +913,10 @@ class LocalControlServer(
             if (report == null) {
                 sendError(exchange, 404, "No trace session report available")
                 return
+            }
+
+            if (!directLoopback && traceSerial != null) {
+                runCatching { adbClient?.pushSessionToApp(traceSerial, report) }
             }
 
             StopTraceResponse(
@@ -736,17 +969,27 @@ class LocalControlServer(
             }
         }
 
-        val payload = log.poll(cursor = cursor, limit = limit)
+        val payload = log.poll(
+            cursor = cursor,
+            limit = limit,
+            category = query["category"],
+            search = query["search"],
+        )
         sendJson(exchange, 200, responseJson.encodeToString(payload))
     }
 
-    private fun handleGetReport(exchange: HttpExchange, sessionId: String) {
+    private fun handleGetReport(
+        exchange: HttpExchange,
+        sessionId: String,
+        query: Map<String, String> = emptyMap(),
+    ) {
         validateSessionId(sessionId)
+        val includeFullBodies = parseBooleanParam(query["full_bodies"], defaultValue = false)
 
         val reportJson = if (engine.state.value.sessionId == sessionId) {
-            engine.exportReportJson()
+            engine.exportReportJson(includeFullBodies = includeFullBodies)
         } else {
-            engine.exportSessionJson(sessionId)
+            engine.exportSessionJson(sessionId, includeFullBodies = includeFullBodies)
         }
 
         if (reportJson == null) {
@@ -754,6 +997,219 @@ class LocalControlServer(
             return
         }
         sendJson(exchange, 200, reportJson)
+    }
+
+    private fun handleDeleteSession(exchange: HttpExchange, sessionId: String) {
+        validateSessionId(sessionId)
+        val deleted = engine.deleteSavedSession(sessionId)
+        if (!deleted) {
+            sendError(exchange, 404, "Session '$sessionId' not found")
+            return
+        }
+        synchronized(sessionLogsLock) {
+            sessionLogs.remove(sessionId)
+        }
+        sendJson(exchange, 200, responseJson.encodeToString(DeleteSessionResponse(deleted = true, sessionId = sessionId)))
+    }
+
+    private fun handlePullSession(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val req = strictRequestJson.decodeFromString<PullSessionRequest>(readRequestBody(exchange))
+        validateSessionId(req.sessionId.trim())
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        val tempFile = java.nio.file.Files.createTempFile("fridascope-pull-", ".json").toFile()
+        try {
+            adb.pullStandaloneSession(device.serial, req.sessionId.trim(), tempFile)
+            sendJson(exchange, 200, tempFile.readText(Charsets.UTF_8))
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private fun handleFridaServerStatus(exchange: HttpExchange, query: Map<String, String>) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val device = adb.resolveDevice(query["device"] ?: defaultDeviceSerial)
+        val targetPort = query["port"]?.trim()?.toIntOrNull() ?: AdbClient.DEFAULT_FRIDA_PORT
+        AdbClient.validatePort(targetPort, "port")
+        val status: FridaServerStatus = adb.checkFridaServerReady(device.serial, targetPort)
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleFridaServerStart(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DevicePortRequest() else strictRequestJson.decodeFromString<DevicePortRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        AdbClient.validatePort(req.port, "port")
+        val status = adb.startFridaServerLoopback(device.serial, req.port)
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleFridaServerStop(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DevicePortRequest() else strictRequestJson.decodeFromString<DevicePortRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        AdbClient.validatePort(req.port, "port")
+        val status = adb.stopFridaServer(device.serial, req.port)
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleCodeShareFetch(exchange: HttpExchange) {
+        val req = strictRequestJson.decodeFromString<CodeShareFetchRequest>(readRequestBody(exchange))
+        val fetched = codeShareClient.fetchProject(req.slug).getOrThrow()
+        val saved = fetched.copy(enabled = req.enable)
+        codeShareStore?.saveScript(saved)
+        sendJson(exchange, 200, responseJson.encodeToString(saved))
+    }
+
+    private fun handleCodeShareToggle(exchange: HttpExchange) {
+        val req = strictRequestJson.decodeFromString<CodeShareToggleRequest>(readRequestBody(exchange))
+        val list = codeShareStore?.setEnabled(req.slug, req.enabled)
+            ?: throw IllegalStateException("CodeShare store is not configured")
+        sendJson(exchange, 200, responseJson.encodeToString(CodeShareLibraryResponse(list)))
+    }
+
+    private fun handleSslStatus(exchange: HttpExchange, query: Map<String, String>) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val device = adb.resolveDevice(query["device"] ?: defaultDeviceSerial)
+        val status: DeviceSslStatus = adb.checkSslEnvironment(device.serial)
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleClearGlobalProxy(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DeviceOnlyRequest() else strictRequestJson.decodeFromString<DeviceOnlyRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        val msg = adb.clearGlobalProxy(device.serial)
+        sendJson(exchange, 200, responseJson.encodeToString(SimpleActionResponse(ok = true, message = msg)))
+    }
+
+    private fun handleSslInstallSystem(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val caStore = requireNotNull(localCaStore) { "LocalCaStore is not configured" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) SslInstallSystemRequest() else strictRequestJson.decodeFromString<SslInstallSystemRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        val ca = caStore.createIfMissing()
+        val info = LocalCaGenerator.inspectCertificate(ca.certificate, ca.certificateDer, ca.certificatePem)
+        val status = adb.installSystemCa(
+            serial = device.serial,
+            sourcePemFile = caStore.certPemFile,
+            certFileName = info.androidCertFileName,
+            persistKernelSuModule = req.persistKsu,
+        )
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleSslStageDer(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val caStore = requireNotNull(localCaStore) { "LocalCaStore is not configured" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DeviceOnlyRequest() else strictRequestJson.decodeFromString<DeviceOnlyRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        val ca = caStore.createIfMissing()
+        val status = adb.stageDerCertificate(
+            serial = device.serial,
+            sourceDerFile = caStore.certDerFile,
+            expectedDerSha256Hex = ca.derSha256Hex,
+        )
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun handleProxyStart(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val caStore = requireNotNull(localCaStore) { "LocalCaStore is not configured" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) ProxyStartRequest() else strictRequestJson.decodeFromString<ProxyStartRequest>(body)
+        AdbClient.validatePort(req.port, "port")
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        caStore.createIfMissing()
+
+        val resp = synchronized(traceLock) {
+            runCatching { activeProxy?.stop() }
+            runCatching { activeReverse?.close() }
+            val proxy = LocalHttpProxy(
+                caProvider = { caStore.load() },
+                onExchange = { exchangeObj -> engine.ingestProxyExchange(exchangeObj) },
+                captureBodiesProvider = { true },
+            )
+            val boundPort = proxy.start(port = req.port).getOrThrow()
+            val reverse = adb.reversePort(device.serial, remotePort = boundPort, localPort = boundPort)
+            val appliedGlobal = if (req.applyGlobalProxy) {
+                adb.applyGlobalProxy(device.serial, boundPort)
+            } else {
+                null
+            }
+            activeProxy = proxy
+            activeReverse = reverse
+            activeProxyDevice = device.serial
+            activeProxyAppliedGlobal = req.applyGlobalProxy
+            ProxyStatusResponse(
+                running = true,
+                port = boundPort,
+                globalHttpProxy = appliedGlobal,
+                capturedCount = proxy.state.value.capturedCount,
+                message = "Proxy listening on 127.0.0.1:$boundPort with adb reverse",
+            )
+        }
+        sendJson(exchange, 200, responseJson.encodeToString(resp))
+    }
+
+    private fun handleProxyStop(exchange: HttpExchange) {
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DeviceOnlyRequest() else strictRequestJson.decodeFromString<DeviceOnlyRequest>(body)
+        val resp = synchronized(traceLock) {
+            val captured = activeProxy?.state?.value?.capturedCount ?: 0L
+            runCatching { activeProxy?.stop() }
+            activeProxy = null
+            runCatching { activeReverse?.close() }
+            activeReverse = null
+            val targetSerial = req.device ?: activeProxyDevice ?: defaultDeviceSerial
+            if (activeProxyAppliedGlobal && targetSerial != null) {
+                runCatching { adbClient?.clearGlobalProxy(targetSerial) }
+            }
+            activeProxyAppliedGlobal = false
+            activeProxyDevice = null
+            ProxyStatusResponse(
+                running = false,
+                port = null,
+                globalHttpProxy = null,
+                capturedCount = captured,
+                message = "Local proxy stopped",
+            )
+        }
+        sendJson(exchange, 200, responseJson.encodeToString(resp))
+    }
+
+    private fun handleRestoreDeviceSsl(exchange: HttpExchange) {
+        val adb = requireNotNull(adbClient) { "ADB client unavailable in direct-loopback mode" }
+        val body = readRequestBody(exchange).trim()
+        val req = if (body.isEmpty()) DeviceOnlyRequest() else strictRequestJson.decodeFromString<DeviceOnlyRequest>(body)
+        val device = adb.resolveDevice(req.device ?: defaultDeviceSerial)
+        val status = adb.restoreDeviceSslAndProxy(device.serial)
+        sendJson(exchange, 200, responseJson.encodeToString(status))
+    }
+
+    private fun resolveRequestedCodeShareScripts(requested: List<String>?): List<CachedCodeShareScript> {
+        if (requested == null) {
+            return codeShareStore?.getEnabledScripts() ?: emptyList()
+        }
+        val out = ArrayList<CachedCodeShareScript>()
+        for (rawSlug in requested) {
+            val trimmed = rawSlug.trim()
+            if (trimmed.isEmpty()) continue
+            val pair = CodeShareClient.parseSlug(trimmed)
+                ?: throw IllegalArgumentException("Invalid CodeShare slug '$trimmed'")
+            val fullSlug = "${pair.first}/${pair.second}"
+            val cached = codeShareStore?.getScript(fullSlug)
+            val script = cached ?: codeShareClient.fetchProject(pair.first, pair.second).getOrThrow().also {
+                codeShareStore?.saveScript(it)
+            }
+            out.add(script)
+        }
+        return out
     }
 
     private fun handleSessions(exchange: HttpExchange) {
