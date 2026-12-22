@@ -47,6 +47,8 @@ data class SessionReport(
     val droppedEvents: Int = 0,
     @SerialName("avoid_root_detection")
     val avoidRootDetection: Boolean = false,
+    @SerialName("codeshare_scripts")
+    val codeShareScripts: List<String> = emptyList(),
 )
 
 @Serializable
@@ -143,6 +145,7 @@ data class EngineSnapshot(
     val profiles: Set<HookProfile> = HookProfile.ALL,
     val avoidRootDetection: Boolean = false,
     val captureNetworkBodies: Boolean = true,
+    val codeShareScripts: List<String> = emptyList(),
     val events: List<TraceEvent> = emptyList(),
     val summary: SessionSummary = SessionSummary(),
     val detections: List<DetectionRecord> = emptyList(),

@@ -52,5 +52,6 @@ fun categoryAccentColor(category: String): Color = when (category.lowercase(Loca
     "ipc" -> Color(0xFFCE93D8)
     "location" -> Color(0xFFFF8A65)
     "lifecycle" -> Color(0xFF64B5F6)
+    "codeshare" -> Color(0xFF80CBC4)
     else -> FridaColors.TextMuted
 }

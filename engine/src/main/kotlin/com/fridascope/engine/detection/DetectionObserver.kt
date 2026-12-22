@@ -8,8 +8,18 @@ import com.fridascope.engine.text.TextBounds
  * Never performs root/Frida evasion or pinning bypasses.
  */
 class DetectionObserver(
-    private val maxRecords: Int = 256,
+    private val maxRecords: Int = DEFAULT_MAX_RECORDS,
 ) {
+    companion object {
+        const val DEFAULT_MAX_RECORDS: Int = 1024
+        const val CRITICAL_HEADROOM: Int = 16
+        val CRITICAL_KINDS: Set<String> = setOf(
+            "session-detach",
+            "session-start-error",
+            "script-error",
+        )
+    }
+
     private val records = ArrayList<DetectionRecord>()
 
     @Synchronized
@@ -23,7 +33,8 @@ class DetectionObserver(
                 kind = "session-detach",
                 signal = TextBounds.truncate(reason, maxLength = 128),
                 detail = TextBounds.truncate(crashSummary, maxLength = 256),
-            )
+            ),
+            critical = true,
         )
     }
 
@@ -35,7 +46,8 @@ class DetectionObserver(
                 kind = "session-start-error",
                 signal = "frida-start-error",
                 detail = TextBounds.truncate(description, maxLength = 256),
-            )
+            ),
+            critical = true,
         )
     }
 
@@ -47,7 +59,8 @@ class DetectionObserver(
                 kind = "script-error",
                 signal = "frida-script-error",
                 detail = TextBounds.truncate(description, maxLength = 256),
-            )
+            ),
+            critical = true,
         )
     }
 
@@ -59,7 +72,8 @@ class DetectionObserver(
                 kind = TextBounds.truncate(kind, maxLength = 64),
                 signal = TextBounds.truncate(signal, maxLength = 128),
                 detail = TextBounds.truncate(detail, maxLength = 256),
-            )
+            ),
+            critical = false,
         )
     }
 
@@ -71,8 +85,19 @@ class DetectionObserver(
         records.clear()
     }
 
-    private fun addRecord(record: DetectionRecord) {
+    private fun addRecord(record: DetectionRecord, critical: Boolean) {
         if (records.size < maxRecords) {
+            records.add(record)
+            return
+        }
+        if (!critical) {
+            return
+        }
+        val lastProbeIdx = records.indexOfLast { it.kind !in CRITICAL_KINDS }
+        if (lastProbeIdx >= 0) {
+            records.removeAt(lastProbeIdx)
+            records.add(record)
+        } else if (records.size < maxRecords + CRITICAL_HEADROOM) {
             records.add(record)
         }
     }

@@ -29,6 +29,33 @@ export function getFakeMissingPathPtr(): NativePointer {
   return fakeMissingPathPtr;
 }
 
+export function isPlausibleUserPtr(
+  p: NativePointer | null | undefined
+): p is NativePointer {
+  return p !== null && p !== undefined && !p.isNull() && p.compare(0x1000) >= 0;
+}
+
+function resolveJavaFilePath(fileObj: any): string {
+  let rawPath = "";
+  try {
+    const p = fileObj.getPath();
+    if (typeof p === "string") rawPath = p;
+  } catch {
+    return "";
+  }
+  if (rawPath.length > 0 && rawPath.charCodeAt(0) !== 0x2f) {
+    try {
+      const abs = fileObj.getAbsolutePath();
+      if (typeof abs === "string" && abs.length > 0) {
+        return abs;
+      }
+    } catch {
+      // Fall back to rawPath.
+    }
+  }
+  return rawPath;
+}
+
 export function installFilesystemJavaHooks(): void {
   try {
     const File = Java.use("java.io.File");
@@ -37,13 +64,7 @@ export function installFilesystemJavaHooks(): void {
     try {
       const existsOv = File.exists.overload();
       existsOv.implementation = function () {
-        let rawPath = "";
-        try {
-          const p = this.getPath();
-          if (typeof p === "string") rawPath = p;
-        } catch {
-          rawPath = "";
-        }
+        const rawPath = resolveJavaFilePath(this);
 
         if (rawPath.length > 0) {
           try {
@@ -93,8 +114,8 @@ export function installFilesystemJavaHooks(): void {
         const ov = File[methodName].overload();
         ov.implementation = function () {
           try {
-            const rawPath = this.getPath();
-            if (typeof rawPath === "string" && rawPath.length > 0) {
+            const rawPath = resolveJavaFilePath(this);
+            if (rawPath.length > 0) {
               const hidden = isHiddenRootOrFridaPath(
                 rawPath,
                 getSelfPackageNameJava()
@@ -126,8 +147,8 @@ export function installFilesystemJavaHooks(): void {
       const lengthOv = File.length.overload();
       lengthOv.implementation = function () {
         try {
-          const rawPath = this.getPath();
-          if (typeof rawPath === "string" && rawPath.length > 0) {
+          const rawPath = resolveJavaFilePath(this);
+          if (rawPath.length > 0) {
             const hidden = isHiddenRootOrFridaPath(
               rawPath,
               getSelfPackageNameJava()
@@ -164,6 +185,7 @@ function hasAsciiPrefix(ptr: NativePointer, prefix: string): boolean {
 }
 
 export function maybeHiddenPathPtr(pathPtr: NativePointer): boolean {
+  if (!isPlausibleUserPtr(pathPtr)) return false;
   const b0 = pathPtr.readU8();
   if (b0 !== 0x2f) return false; // Must start with '/'
   const b1 = pathPtr.add(1).readU8();
@@ -202,7 +224,9 @@ export function installFilesystemNativeHooks(): void {
     { name: "fstatat", pathIdx: 1 },
     { name: "fstatat64", pathIdx: 1 },
     { name: "newfstatat", pathIdx: 1 },
+    { name: "statx", pathIdx: 1 },
     { name: "fopen", pathIdx: 0 },
+    { name: "opendir", pathIdx: 0 },
   ];
 
   for (const target of targets) {
@@ -222,7 +246,7 @@ export function installFilesystemNativeHooks(): void {
           if (isInternalFsBypass(this.threadId)) return;
           try {
             const pathPtr = args[pathIdx];
-            if (pathPtr === undefined || pathPtr.isNull()) return;
+            if (!isPlausibleUserPtr(pathPtr)) return;
             if (!maybeHiddenPathPtr(pathPtr)) return;
             const filePath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
             if (!filePath) return;

@@ -7,6 +7,7 @@ import {
   setProcMaskingArmed,
 } from "./proc_masking";
 import { installPropertiesJavaHooks, installPropertiesNativeHooks } from "./properties";
+import { installRootBeerJavaHooks } from "./rootbeer";
 
 export { setProcMaskingArmed };
 
@@ -24,4 +25,5 @@ export function installRootAvoidanceJavaHooks(): void {
   installPropertiesJavaHooks();
   installPackagesJavaHooks();
   installCommandsJavaHooks();
+  installRootBeerJavaHooks();
 }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,16 +27,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +51,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,15 +84,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AppSelectorScreen(
     vm: FridaScopeViewModel,
     onOpenLiveReport: () -> Unit,
-    onOpenSettings: () -> Unit = {},
+    onOpenCodeShare: () -> Unit = {},
 ) {
     val installedApps by vm.installedApps.collectAsStateWithLifecycle()
     val isLoadingApps by vm.isLoadingApps.collectAsStateWithLifecycle()
+    val isRefreshingApps by vm.isRefreshingApps.collectAsStateWithLifecycle()
     val recents by vm.recentPackages.collectAsStateWithLifecycle()
     val runningPids by vm.runningPids.collectAsStateWithLifecycle()
     val searchQuery by vm.appSearchQuery.collectAsStateWithLifecycle()
@@ -100,6 +107,8 @@ fun AppSelectorScreen(
     val serverStatus by vm.serverStatus.collectAsStateWithLifecycle()
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
     val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
+    val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
+    val enabledCodeShare = remember(codeShareLibrary) { codeShareLibrary.filter { it.enabled } }
 
     var configExpanded by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -156,6 +165,7 @@ fun AppSelectorScreen(
 
     Scaffold(
         containerColor = FridaColors.Background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     ) { innerPadding ->
         Column(
@@ -205,16 +215,6 @@ fun AppSelectorScreen(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Text("Sessions (${savedSessions.size})", style = MaterialTheme.typography.labelMedium)
-                    }
-                    IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings",
-                            tint = FridaColors.Secondary,
-                        )
                     }
                 }
             }
@@ -330,6 +330,52 @@ fun AppSelectorScreen(
                 }
             }
 
+            // Compact active CodeShare banner (only shown when scripts are enabled; full catalog is in the CodeShare bottom tab)
+            if (enabledCodeShare.isNotEmpty()) {
+                Surface(
+                    color = FridaColors.Surface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, FridaColors.Primary.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenCodeShare),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = "Active CodeShare scripts",
+                                tint = FridaColors.Primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "CodeShare (${enabledCodeShare.size}): ${enabledCodeShare.joinToString(", ") { it.slug }}",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = FridaColors.Primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Manage CodeShare scripts",
+                            tint = FridaColors.TextMuted,
+                        )
+                    }
+                }
+            }
+
             // Real-time search bar
             OutlinedTextField(
                 value = searchQuery,
@@ -380,7 +426,7 @@ fun AppSelectorScreen(
                 )
             }
 
-            // Virtualized app list (Recents first, then alphabetical)
+            // Virtualized app list (Recents first, then alphabetical) with pull-to-refresh
             if (isLoadingApps && installedApps.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -400,65 +446,84 @@ fun AppSelectorScreen(
                         )
                     }
                 }
-            } else if (filtered.totalCount == 0) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "No matching apps for \"$searchQuery\" (${filterMode.displayName})",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = FridaColors.TextMuted,
-                    )
-                }
             } else {
-                LazyColumn(
+                val pullRefreshState = rememberPullToRefreshState()
+                PullToRefreshBox(
+                    isRefreshing = isRefreshingApps,
+                    onRefresh = { vm.pullRefreshApps() },
+                    state = pullRefreshState,
+                    indicator = {
+                        PullToRefreshDefaults.Indicator(
+                            state = pullRefreshState,
+                            isRefreshing = isRefreshingApps,
+                            containerColor = FridaColors.SurfaceElevated,
+                            color = FridaColors.Primary,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (filtered.recents.isNotEmpty()) {
-                        item(key = "section_recents") {
-                            SectionHeader(text = "RECENTS (${filtered.recents.size})")
-                        }
-                        items(
-                            items = filtered.recents,
-                            key = { "recent:${it.app.packageName}" },
-                        ) { item ->
-                            AppSelectorRow(
-                                item = item,
-                                vm = vm,
-                                onTap = {
-                                    vm.selectAppForTrace(item.app.packageName)
-                                    onOpenLiveReport()
-                                },
-                            )
-                        }
-                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (filtered.totalCount == 0) {
+                            item(key = "empty_state") {
+                                Box(
+                                    modifier = Modifier.fillParentMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "No matching apps for \"$searchQuery\" (${filterMode.displayName})",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = FridaColors.TextMuted,
+                                    )
+                                }
+                            }
+                        } else {
+                            if (filtered.recents.isNotEmpty()) {
+                                item(key = "section_recents") {
+                                    SectionHeader(text = "RECENTS (${filtered.recents.size})")
+                                }
+                                items(
+                                    items = filtered.recents,
+                                    key = { "recent:${it.app.packageName}" },
+                                ) { item ->
+                                    AppSelectorRow(
+                                        item = item,
+                                        vm = vm,
+                                        onTap = {
+                                            vm.selectAppForTrace(item.app.packageName)
+                                            onOpenLiveReport()
+                                        },
+                                    )
+                                }
+                            }
 
-                    if (filtered.others.isNotEmpty()) {
-                        item(key = "section_all") {
-                            SectionHeader(
-                                text = "${filterMode.displayName.uppercase()} APPS (${filtered.others.size})",
-                                modifier = Modifier.padding(top = if (filtered.recents.isNotEmpty()) 6.dp else 0.dp),
-                            )
-                        }
-                        items(
-                            items = filtered.others,
-                            key = { "app:${it.app.packageName}" },
-                        ) { item ->
-                            AppSelectorRow(
-                                item = item,
-                                vm = vm,
-                                onTap = {
-                                    vm.selectAppForTrace(item.app.packageName)
-                                    onOpenLiveReport()
-                                },
-                            )
+                            if (filtered.others.isNotEmpty()) {
+                                item(key = "section_all") {
+                                    SectionHeader(
+                                        text = "${filterMode.displayName.uppercase()} APPS (${filtered.others.size})",
+                                        modifier = Modifier.padding(top = if (filtered.recents.isNotEmpty()) 6.dp else 0.dp),
+                                    )
+                                }
+                                items(
+                                    items = filtered.others,
+                                    key = { "app:${it.app.packageName}" },
+                                ) { item ->
+                                    AppSelectorRow(
+                                        item = item,
+                                        vm = vm,
+                                        onTap = {
+                                            vm.selectAppForTrace(item.app.packageName)
+                                            onOpenLiveReport()
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }

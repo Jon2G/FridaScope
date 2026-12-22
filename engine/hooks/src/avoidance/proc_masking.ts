@@ -10,6 +10,7 @@ import {
   isDisposed,
   isInternalFsBypass,
   leaveInternalFsBypass,
+  registerTeardown,
   safeReadBytesAsUtf8,
   safeReadUtf8,
   safeStr,
@@ -17,6 +18,7 @@ import {
 import {
   FAKE_MISSING_PATH,
   getFakeMissingPathPtr,
+  isPlausibleUserPtr,
   maybeHiddenPathPtr,
 } from "./filesystem";
 import {
@@ -37,16 +39,21 @@ const AF_INET = 2;
 const AF_INET6 = 10;
 const FRIDA_PORTS = new Set<number>([27042, 27043]);
 
+const O_ACCMODE = 0x3;
 const O_RDONLY = 0x0;
 const O_RDWR = 0x2;
 const O_CREAT = 0x40;
 const O_TRUNC = 0x200;
+const O_DIRECTORY_ARM64 = 0x4000;
+const O_DIRECTORY_X86 = 0x10000;
 const O_CLOEXEC = 0x80000;
+const O_PATH = 0x200000;
 const MFD_CLOEXEC = 1;
 const AT_FDCWD = -100;
 const SEEK_SET = 0;
 const EINTR = 4;
 const ENOENT = 2;
+const PTRACE_TRACEME = 0;
 
 const MAX_PATH_READ_BYTES = 512;
 const PROC_READ_CHUNK_BYTES = 16384;
@@ -175,6 +182,7 @@ function procDetectionKind(procKind: SensitiveProcKind): string {
     case "smaps":
     case "task_comm":
     case "net_tcp":
+    case "net_unix":
       return "frida-probe";
     case "mounts":
       return "root-probe";
@@ -183,11 +191,27 @@ function procDetectionKind(procKind: SensitiveProcKind): string {
   }
 }
 
+function ptraceRequestLabel(req: number): string {
+  switch (req) {
+    case 0:
+      return "PTRACE_TRACEME";
+    case 16:
+      return "PTRACE_ATTACH";
+    case 17:
+      return "PTRACE_DETACH";
+    case 0x4206:
+      return "PTRACE_SEIZE";
+    default:
+      return String(req);
+  }
+}
+
 function startsWithProcOrDoubleSlash(pathPtr: NativePointer): boolean {
+  if (!isPlausibleUserPtr(pathPtr)) return false;
   const b0 = pathPtr.readU8();
   if (b0 !== 0x2f) return false; // '/'
   const b1 = pathPtr.add(1).readU8();
-  if (b1 === 0x2f) return true; // '//' redundant leading slash; fall through to normalizePath
+  if (b1 === 0x2f || b1 === 0x2e) return true; // '//', '/./', '/../' -> fall through to normalizePath
   if (b1 !== 0x70) return false; // 'p'
   if (pathPtr.add(2).readU8() !== 0x72) return false; // 'r'
   if (pathPtr.add(3).readU8() !== 0x6f) return false; // 'o'
@@ -196,7 +220,7 @@ function startsWithProcOrDoubleSlash(pathPtr: NativePointer): boolean {
 }
 
 function shouldInspectReadlinkPath(pathPtr: NativePointer): boolean {
-  if (pathPtr.isNull()) return false;
+  if (!isPlausibleUserPtr(pathPtr)) return false;
   if (startsWithProcOrDoubleSlash(pathPtr)) return true;
   const b0 = pathPtr.readU8();
   if (b0 !== 0x2f) return false; // Must be absolute
@@ -344,18 +368,24 @@ export function installProcMaskingNativeHooks(options?: {
     return null;
   };
 
-  const readAllBounded = (fd: number): Uint8Array | null => {
+  const readAllBounded = (
+    fd: number
+  ): { bytes: Uint8Array; reachedEof: boolean } | null => {
     if (readFn === null) return null;
     const chunkBuf = Memory.alloc(PROC_READ_CHUNK_BYTES);
     const chunks: Uint8Array[] = [];
     let totalBytes = 0;
+    let reachedEof = false;
 
     for (let iter = 0; iter < MAX_IO_ITERATIONS; iter++) {
       const remaining = PROC_READ_MAX_BYTES - totalBytes;
       if (remaining <= 0) break;
       const toRead = Math.min(PROC_READ_CHUNK_BYTES, remaining);
       const n = toNum(readFn(fd, chunkBuf, toRead));
-      if (n === 0) break;
+      if (n === 0) {
+        reachedEof = true;
+        break;
+      }
       if (n < 0) {
         if (getErrno() === EINTR) {
           continue;
@@ -374,7 +404,7 @@ export function installProcMaskingNativeHooks(options?: {
       merged.set(chunks[i], offset);
       offset += chunks[i].length;
     }
-    return merged;
+    return { bytes: merged, reachedEof };
   };
 
   const writeAllBounded = (fd: number, data: Uint8Array): boolean => {
@@ -468,6 +498,7 @@ export function installProcMaskingNativeHooks(options?: {
 
   if (readFn !== null && writeFn !== null && lseekFn !== null && closeFn !== null) {
     const seenOpenAddrs = new Set<string>();
+    const activeOpenDepth = new Map<number, number>();
     const pendingProcOpens = new Map<
       number,
       {
@@ -479,6 +510,11 @@ export function installProcMaskingNativeHooks(options?: {
       }
     >();
 
+    registerTeardown(() => {
+      activeOpenDepth.clear();
+      pendingProcOpens.clear();
+    });
+
     const openTargets: ReadonlyArray<{
       name: string;
       pathIdx: number;
@@ -488,11 +524,11 @@ export function installProcMaskingNativeHooks(options?: {
     }> = [
       { name: "open", pathIdx: 0, flagsIdx: 1, apiName: "libc.open", observeFileEvent: true },
       { name: "open64", pathIdx: 0, flagsIdx: 1, apiName: "libc.open", observeFileEvent: true },
-      { name: "__open_2", pathIdx: 0, flagsIdx: 1, apiName: "libc.open", observeFileEvent: false },
+      { name: "__open_2", pathIdx: 0, flagsIdx: 1, apiName: "libc.open", observeFileEvent: true },
       { name: "openat", pathIdx: 1, flagsIdx: 2, apiName: "libc.openat", observeFileEvent: true },
       { name: "openat64", pathIdx: 1, flagsIdx: 2, apiName: "libc.openat", observeFileEvent: true },
       { name: "__openat", pathIdx: 1, flagsIdx: 2, apiName: "libc.openat", observeFileEvent: true },
-      { name: "__openat_2", pathIdx: 1, flagsIdx: 2, apiName: "libc.openat", observeFileEvent: false },
+      { name: "__openat_2", pathIdx: 1, flagsIdx: 2, apiName: "libc.openat", observeFileEvent: true },
     ];
 
     for (const target of openTargets) {
@@ -510,19 +546,26 @@ export function installProcMaskingNativeHooks(options?: {
             if (isDisposed()) return;
             const tid = this.threadId;
             if (isInternalFsBypass(tid)) return;
+            const prevDepth = activeOpenDepth.get(tid) ?? 0;
+            activeOpenDepth.set(tid, prevDepth + 1);
+            this._enteredOpenDepth = true;
+            if (prevDepth > 0) return;
             try {
               const pathPtr = args[pathIdx];
-              if (pathPtr === undefined || pathPtr.isNull()) return;
+              if (!isPlausibleUserPtr(pathPtr)) return;
               const procFlags = args[flagsIdx] ? args[flagsIdx].toInt32() : 0;
 
               const shouldObserve =
                 observeFileEvent && fileOpenObserver !== undefined;
               const maybeHidden = maybeHiddenPathPtr(pathPtr);
+              const isReadOnlyRegular =
+                (procFlags & O_ACCMODE) === O_RDONLY &&
+                (procFlags & (O_PATH | O_DIRECTORY_ARM64 | O_DIRECTORY_X86)) === 0;
               const maybeProc =
                 procMaskingArmed &&
                 tid !== fridaJsThreadId &&
                 !pendingProcOpens.has(tid) &&
-                (procFlags & 0x3) !== 1 &&
+                isReadOnlyRegular &&
                 startsWithProcOrDoubleSlash(pathPtr);
 
               if (!shouldObserve && !maybeHidden && !maybeProc) {
@@ -549,14 +592,14 @@ export function installProcMaskingNativeHooks(options?: {
                   getCachedSelfPackageName()
                 );
                 if (hidden !== null) {
-                  emitDetection(hidden.kind, `libc.${target.name}`, rawPath);
+                  emitDetection(hidden.kind, apiName, rawPath);
                   args[pathIdx] = missingPathPtr;
                   return;
                 }
               }
 
               // 3. Layer 4 /proc fd substitution (skip during frida-java-bridge bootstrap,
-              //    Frida's own JS thread, nested opens, and O_WRONLY).
+              //    Frida's own JS thread, nested opens, and non-read-only/O_PATH/O_DIRECTORY opens).
               if (!maybeProc) return;
 
               const procKind = classifySensitiveProcPath(rawPath);
@@ -577,6 +620,14 @@ export function installProcMaskingNativeHooks(options?: {
           },
           onLeave(retval) {
             const tid = this.threadId;
+            if (this._enteredOpenDepth === true) {
+              const depth = activeOpenDepth.get(tid) ?? 0;
+              if (depth <= 1) {
+                activeOpenDepth.delete(tid);
+              } else {
+                activeOpenDepth.set(tid, depth - 1);
+              }
+            }
             const pending = pendingProcOpens.get(tid);
             if (pending === undefined || pending.targetName !== target.name) {
               return;
@@ -594,8 +645,8 @@ export function installProcMaskingNativeHooks(options?: {
 
               enterInternalFsBypass(tid);
               try {
-                const rawBytes = readAllBounded(origFd);
-                if (rawBytes === null) {
+                const readResult = readAllBounded(origFd);
+                if (readResult === null) {
                   emitProcWarning(
                     `proc_masking readAllBounded failed for ${safeStr(procPath, 96)} (errno=${getErrno()})`
                   );
@@ -607,8 +658,14 @@ export function installProcMaskingNativeHooks(options?: {
                   return;
                 }
 
-                const rawText = decodeUtf8Bytes(rawBytes);
+                const rawText = decodeUtf8Bytes(readResult.bytes);
                 const filteredText = filterProcContent(procKind, rawText);
+                if (readResult.reachedEof && filteredText === rawText) {
+                  const seekRes = toNum(lseekFn(origFd, 0, SEEK_SET));
+                  if (seekRes === 0) {
+                    return;
+                  }
+                }
                 const filteredBytes = encodeUtf8Bytes(filteredText);
 
                 const newFd = createReplacementFd(procFlags, tid);
@@ -676,7 +733,7 @@ export function installProcMaskingNativeHooks(options?: {
           try {
             const addrPtr = args[1];
             const addrLen = args[2].toUInt32();
-            if (addrPtr.isNull() || addrLen < 2) return;
+            if (!isPlausibleUserPtr(addrPtr) || addrLen < 2) return;
 
             const family = addrPtr.readU16();
             if (family === AF_INET && addrLen >= 8 && fakeInetAddrPtr !== null) {
@@ -872,6 +929,54 @@ export function installProcMaskingNativeHooks(options?: {
       });
     } catch (err) {
       emitWarning(`Failed to attach ${apiName}: ${safeStr(err, 180)}`);
+    }
+  }
+
+  // =========================================================================
+  // 5. Safe PTRACE_TRACEME-only anti-debug handling on libc.so!ptrace
+  // =========================================================================
+  const ptraceAddr = findNativeExport(["libc.so"], "ptrace");
+  if (ptraceAddr !== null) {
+    try {
+      Interceptor.attach(ptraceAddr, {
+        onEnter(args) {
+          if (isDisposed()) return;
+          try {
+            this._ptraceReq = args[0].toInt32();
+            this._ptracePid = args[1].toInt32();
+          } catch {
+            this._ptraceReq = -1;
+            this._ptracePid = -1;
+          }
+        },
+        onLeave(retval) {
+          if (isDisposed()) return;
+          try {
+            const req =
+              typeof this._ptraceReq === "number" ? this._ptraceReq : -1;
+            const pid =
+              typeof this._ptracePid === "number" ? this._ptracePid : -1;
+            const ret = retval.toInt32();
+            if (req === PTRACE_TRACEME || ret < 0) {
+              emitDetection(
+                "anti-debug-probe",
+                "libc.ptrace",
+                `request=${ptraceRequestLabel(req)}(${req}) pid=${pid} ret=${ret}`
+              );
+            }
+            if (req === PTRACE_TRACEME && ret < 0) {
+              setErrno(0);
+              retval.replace(ptr(0));
+            }
+          } catch {
+            // Never disrupt non-TRACEME ptrace calls or error handling.
+          }
+        },
+      });
+    } catch (err) {
+      emitWarning(
+        `Failed to attach libc.ptrace avoidance hook: ${safeStr(err, 180)}`
+      );
     }
   }
 }

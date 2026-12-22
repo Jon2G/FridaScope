@@ -4,10 +4,13 @@ import {
   installRootAvoidanceNativeHooks,
   setProcMaskingArmed,
 } from "./avoidance";
+import { notifyCodeShareStatus, prepareCodeShareRuntime } from "./codeshare_compat";
 import {
   disposeAll,
   emitEvent,
   emitWarning,
+  enterInternalFsBypass,
+  leaveInternalFsBypass,
   readAgentConfig,
   setJavaTeardownRunner,
   startRuntime,
@@ -25,6 +28,18 @@ import { installNetworkJavaHooks, installNetworkNativeHooks } from "./profiles/n
 
 startRuntime();
 
+const globalScope = globalThis as Record<string, unknown>;
+globalScope.__FRIDASCOPE_PREPARE_CODESHARE__ = () => {
+  prepareCodeShareRuntime(Java);
+};
+globalScope.__FRIDASCOPE_NOTIFY_CODESHARE__ = (
+  slug: string,
+  status: string,
+  detail?: string
+) => {
+  notifyCodeShareStatus(slug, status, detail);
+};
+
 const config = readAgentConfig();
 for (const unknown of config.unknownProfiles) {
   emitWarning(`Unknown FridaScope hook profile ignored: ${unknown}`);
@@ -32,8 +47,18 @@ for (const unknown of config.unknownProfiles) {
 
 const selected = new Set(config.profiles);
 
+if (config.avoidRootDetection) {
+  // Disarm /proc masking while frida-java-bridge bootstraps ART and Java.registerClass()
+  // loads helper DEXes on JVM-attached threads; arm immediately for native-only processes.
+  setProcMaskingArmed(!Java.available);
+  installRootAvoidanceNativeHooks({
+    fileOpenObserver: selected.has("file")
+      ? createFileOpenObserver(config.noiseFilter)
+      : undefined,
+  });
+}
 if (config.detections) {
-  installDetectionNativeHooks();
+  installDetectionNativeHooks({ skipPtrace: config.avoidRootDetection });
 }
 if (selected.has("network")) {
   installNetworkNativeHooks();
@@ -43,16 +68,6 @@ if (selected.has("file") && !config.avoidRootDetection) {
 }
 if (selected.has("crypto")) {
   installCryptoNativeHooks();
-}
-if (config.avoidRootDetection) {
-  // Arm /proc masking immediately (Frida's own JS thread is already exempted via fridaJsThreadId)
-  // so early native startup /proc/self/maps scans do not race ahead of Java.perform().
-  setProcMaskingArmed(true);
-  installRootAvoidanceNativeHooks({
-    fileOpenObserver: selected.has("file")
-      ? createFileOpenObserver(config.noiseFilter)
-      : undefined,
-  });
 }
 
 const readyArgs = {
@@ -71,26 +86,35 @@ if (Java.available) {
   });
 
   Java.perform(() => {
-    if (config.detections) {
-      installDetectionJavaHooks({ skipFileExists: config.avoidRootDetection });
-    }
-    if (selected.has("lifecycle")) {
-      installLifecycleJavaHooks();
-    }
-    if (selected.has("network")) {
-      installNetworkJavaHooks(config.captureNetworkBodies);
-    }
-    if (selected.has("crypto")) {
-      installCryptoJavaHooks();
-    }
-    if (selected.has("ipc")) {
-      installIpcJavaHooks(config.noiseFilter);
-    }
-    if (selected.has("location")) {
-      installLocationJavaHooks();
-    }
-    if (config.avoidRootDetection) {
-      installRootAvoidanceJavaHooks();
+    const tid = Process.getCurrentThreadId();
+    enterInternalFsBypass(tid);
+    try {
+      if (config.avoidRootDetection) {
+        installRootAvoidanceJavaHooks();
+      }
+      if (config.detections) {
+        installDetectionJavaHooks({ skipFileExists: config.avoidRootDetection });
+      }
+      if (selected.has("lifecycle")) {
+        installLifecycleJavaHooks();
+      }
+      if (selected.has("network")) {
+        installNetworkJavaHooks(config.captureNetworkBodies);
+      }
+      if (selected.has("crypto")) {
+        installCryptoJavaHooks();
+      }
+      if (selected.has("ipc")) {
+        installIpcJavaHooks(config.noiseFilter);
+      }
+      if (selected.has("location")) {
+        installLocationJavaHooks();
+      }
+      if (config.avoidRootDetection) {
+        setProcMaskingArmed(true);
+      }
+    } finally {
+      leaveInternalFsBypass(tid);
     }
     emitEvent("lifecycle", "FridaScope.ready", readyArgs);
   });

@@ -11,13 +11,31 @@ const hooksRoot = path.resolve(__dirname, "..");
 const resourcesHooksDir = path.resolve(hooksRoot, "../src/main/resources/hooks");
 const bundlePath = path.join(resourcesHooksDir, "agent.bundle.js");
 
-async function loadTsModuleInVm(relPath, extraGlobals = {}) {
+async function loadTsModuleInVm(relPath, extraGlobals = {}, options = {}) {
+  return runBundledInVm(
+    { entryPoints: [path.join(hooksRoot, relPath)] },
+    extraGlobals,
+    options
+  );
+}
+
+async function loadTsSnippetInVm(source, extraGlobals = {}, options = {}) {
+  return runBundledInVm(
+    { stdin: { contents: source, resolveDir: hooksRoot, loader: "ts" } },
+    extraGlobals,
+    options
+  );
+}
+
+async function runBundledInVm(entryConfig, extraGlobals = {}, options = {}) {
+  const external = options.mockJava !== undefined ? ["frida-java-bridge"] : [];
   const result = await build({
-    entryPoints: [path.join(hooksRoot, relPath)],
+    ...entryConfig,
     bundle: true,
     format: "cjs",
     platform: "node",
     target: ["es2020"],
+    external,
     write: false,
   });
   const code = result.outputFiles[0].text;
@@ -25,6 +43,14 @@ async function loadTsModuleInVm(relPath, extraGlobals = {}) {
   const sandbox = {
     module: mod,
     exports: mod.exports,
+    ...(options.mockJava !== undefined
+      ? {
+          require: (id) => {
+            if (id === "frida-java-bridge") return options.mockJava;
+            throw new Error(`Unexpected require in VM test: ${id}`);
+          },
+        }
+      : {}),
     Date,
     Math,
     Map,
@@ -44,6 +70,41 @@ async function loadTsModuleInVm(relPath, extraGlobals = {}) {
   sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox);
   return { exports: mod.exports, sandbox };
+}
+
+function stripJsComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+}
+
+function makeJavaMethodMock(overloadsBySig) {
+  const byKey = new Map();
+  const requestedSigs = [];
+  for (const [sigKey, origFn] of Object.entries(overloadsBySig)) {
+    const ov = {
+      implementation: null,
+      call(thisArg, ...args) {
+        return origFn.apply(thisArg, args);
+      },
+      invoke(thisArg, ...args) {
+        return typeof this.implementation === "function"
+          ? this.implementation.apply(thisArg, args)
+          : origFn.apply(thisArg, args);
+      },
+    };
+    byKey.set(sigKey, ov);
+  }
+  return {
+    requestedSigs,
+    overload(...sig) {
+      const key = sig.join(",");
+      requestedSigs.push(key);
+      const ov = byKey.get(key);
+      if (!ov) throw new Error(`No mocked overload for signature: (${key})`);
+      return ov;
+    },
+  };
 }
 
 function makeBoundedMemoryPtr(bytesOrString, options = {}) {
@@ -953,4 +1014,1318 @@ test("runtime network body helpers classify binary types and split >4KB bodies i
   assert.equal(blobs[0].body_id, largeRes.bodyId);
   assert.equal(blobs[0].direction, "response");
   assert.equal(blobs[0].text, largeText);
+});
+
+test("acceptance: expanded generic root paths, packages, and zero false positives in avoidance/paths.ts", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  const expectedHiddenRootPaths = [
+    "/system/app/SuperUser.apk",
+    "/data/app/Superuser.apk",
+    "/data/app/SuperSu.apk",
+    "/system/app/Kinguser.apk",
+    "/system/priv-app/KingUser.apk",
+    "/data/app/eu.chainfire.supersu-1.apk",
+    "/system_ext/bin/su",
+    "/system_ext/xbin/su",
+    "/data/su",
+    "/subin",
+    "/subin/su",
+    "/subin/daemonsu",
+    "/.subackup",
+    "/data/.supersu",
+    "/data/adb/magisk.img",
+    "/data/adb/magisk.db",
+    "/data/adb/magisk_simple",
+    "/data/adb/apatch",
+    "/sbin/magiskhide",
+    "/magisk",
+    "/magisk/.core/bin/su",
+    "/system/addon.d/99-magisk.sh",
+    "/system/addon.d/51-addonsu.sh",
+    "/system/etc/.installed_su_daemon",
+    "/system/xbin/sugote",
+    "/system/xbin/sugote-mksh",
+    "/system/xbin/.tmpsu",
+    "/system/xbin/ku.sud",
+    "/system/bin/supersu",
+    "/data/data/eu.chainfire.suhide",
+    "/dev/proca_magisk",
+  ];
+  for (const p of expectedHiddenRootPaths) {
+    assert.equal(
+      paths.isHiddenRootOrFridaPath(p)?.kind,
+      "root-probe",
+      `expected hidden root-probe for ${p}`
+    );
+  }
+
+  const expectedHiddenPackages = [
+    "eu.chainfire.supersu.pro",
+    "eu.chainfire.suhide",
+    "me.phh.superuser",
+    "com.kingouser.com",
+    "com.formyhm.hiderootPremium",
+    "io.github.vvb2060.magisk.lite",
+    "com.android.vending.billing.InAppBillingService.COIN",
+    "com.android.vending.billing.InAppBillingService.LUCK",
+    "com.xmodgame",
+    "com.cih.game_cih",
+    "com.charles.lpoqasert",
+    "catch_.me_.if_.you_.can_",
+  ];
+  for (const pkg of expectedHiddenPackages) {
+    assert.equal(
+      paths.isHiddenRootPackage(pkg),
+      true,
+      `expected hidden root package ${pkg}`
+    );
+    assert.equal(
+      paths.isHiddenRootPackage(pkg, pkg),
+      false,
+      `selfPkg exemption must preserve ${pkg}`
+    );
+  }
+
+  const innocentPaths = [
+    "/data/user/0/com.example/files/support.json",
+    "/data/user/0/com.example/cache/result.txt",
+    "/system/lib64/libsurfaceflinger.so",
+    "/system/bin/mu",
+    "/data/user/0/com.example/files/su",
+    "/data/user/0/com.example/files/substrate_demo.txt",
+    "/data/user/0/com.example/files/apatchwork.json",
+    "/data/app/com.example.app-1/base.apk",
+    "/system_ext/lib64/libsurfaceflinger.so",
+  ];
+  for (const p of innocentPaths) {
+    assert.equal(
+      paths.isHiddenRootOrFridaPath(p),
+      null,
+      `expected zero false positive for ${p}`
+    );
+  }
+});
+
+test("acceptance: ro.build.selinux, SANITIZED_FINGERPRINT_PROPERTIES, and sanitizeBuildFingerprint", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  assert.equal(paths.SPOOFED_SYSTEM_PROPERTIES["ro.build.selinux"], "1");
+  assert.ok(paths.SANITIZED_FINGERPRINT_PROPERTIES instanceof Set);
+
+  const expectedFpProps = [
+    "ro.build.fingerprint",
+    "ro.system.build.fingerprint",
+    "ro.vendor.build.fingerprint",
+    "ro.product.build.fingerprint",
+    "ro.odm.build.fingerprint",
+    "ro.bootimage.build.fingerprint",
+    "ro.system_ext.build.fingerprint",
+  ];
+  for (const prop of expectedFpProps) {
+    assert.equal(
+      paths.SANITIZED_FINGERPRINT_PROPERTIES.has(prop),
+      true,
+      `expected ${prop} in SANITIZED_FINGERPRINT_PROPERTIES`
+    );
+  }
+  assert.equal(paths.SANITIZED_FINGERPRINT_PROPERTIES.has("ro.product.model"), false);
+  assert.equal(paths.SANITIZED_FINGERPRINT_PROPERTIES.has("ro.build.tags"), false);
+
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/1:userdebug/test-keys"),
+    "google/kodiak/kodiak:17/BP1A/1:user/release-keys"
+  );
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/1:eng/test-keys"),
+    "google/kodiak/kodiak:17/BP1A/1:user/release-keys"
+  );
+  assert.equal(
+    paths.sanitizeBuildFingerprint("google/kodiak/kodiak:17/BP1A/1:user/release-keys"),
+    "google/kodiak/kodiak:17/BP1A/1:user/release-keys"
+  );
+});
+
+test("acceptance: /proc/net/unix classification & filtering and tightened maps/readlink filters", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  assert.equal(paths.classifySensitiveProcPath("/proc/net/unix"), "net_unix");
+  assert.equal(paths.classifySensitiveProcPath("//proc//net//unix"), "net_unix");
+  assert.equal(paths.classifySensitiveProcPath("/proc/net/unix2"), null);
+
+  const unixSample = [
+    "Num       RefCount Protocol Flags    Type St Inode Path",
+    "00000000: 00000002 00000000 00010000 0001 01 1001 /dev/socket/logdw",
+    "00000001: 00000002 00000000 00010000 0001 01 1002 @frida-server-ipc",
+    "00000002: 00000002 00000000 00010000 0001 01 1003 @linjector-1234",
+    "00000003: 00000002 00000000 00010000 0001 01 1004 /data/local/tmp/re.frida.server/sock",
+    "00000004: 00000002 00000000 00010000 0001 01 1005 @magisk_daemon",
+    "00000005: 00000002 00000000 00010000 0001 01 1006 @kernelsu_ctl",
+    "00000006: 00000002 00000000 00010000 0001 01 1007 /data/adb/ksu/ksud.sock",
+    "00000007: 00000002 00000000 00010000 0001 01 1008 @zygisk_socket",
+    "00000008: 00000002 00000000 00010000 0001 01 1009 /data/adb/apatch/sock",
+    "00000009: 00000002 00000000 00010000 0001 01 1010 /data/misc/apatchwork/sock",
+    "0000000a: 00000002 00000000 00010000 0001 01 1011 @jdwp-control",
+    "",
+  ].join("\n");
+  const filteredUnix = paths.filterProcContent("net_unix", unixSample);
+  assert.ok(filteredUnix.includes("/dev/socket/logdw"));
+  assert.ok(filteredUnix.includes("@jdwp-control"));
+  assert.ok(filteredUnix.includes("/data/misc/apatchwork/sock"));
+  for (const dropped of [
+    "frida-server-ipc",
+    "linjector",
+    "re.frida.server",
+    "magisk_daemon",
+    "kernelsu_ctl",
+    "ksud.sock",
+    "zygisk_socket",
+    "/data/adb/apatch/sock",
+  ]) {
+    assert.equal(filteredUnix.includes(dropped), false, `net_unix must strip ${dropped}`);
+  }
+
+  const mapsSample = [
+    "7000-7001 r-xp 0000 fd:00 1 /system/lib64/libc.so",
+    "7001-7002 r-xp 0000 fd:00 2 /data/local/tmp/libsubstrate.so",
+    "7002-7003 r-xp 0000 fd:00 3 /data/app/com.saurik.substrate/lib/libsub.so",
+    "7003-7004 r-xp 0000 fd:00 4 /system/framework/XposedBridge.jar",
+    "7004-7005 r-xp 0000 fd:00 5 /data/adb/apatch/bin/apd",
+    "7005-7006 r-xp 0000 fd:00 6 /data/data/eu.chainfire.suhide/lib.so",
+    "7006-7007 r-xp 0000 fd:00 7 /data/app/com.example/lib/arm64/libmediapatch.so",
+    "7007-7008 r-xp 0000 fd:00 8 /data/app/com.example/lib/arm64/substrate_demo.so",
+    "7008-7009 r-xp 0000 fd:00 9 /data/app/com.example/lib/arm64/apatchwork.so",
+    "",
+  ].join("\n");
+  const filteredMaps = paths.filterProcContent("maps", mapsSample);
+  assert.ok(filteredMaps.includes("/system/lib64/libc.so"));
+  assert.ok(filteredMaps.includes("libmediapatch.so"));
+  assert.ok(filteredMaps.includes("substrate_demo.so"));
+  assert.ok(filteredMaps.includes("apatchwork.so"));
+  for (const dropped of [
+    "libsubstrate.so",
+    "com.saurik.substrate",
+    "XposedBridge.jar",
+    "/data/adb/apatch/bin/apd",
+    "suhide",
+  ]) {
+    assert.equal(filteredMaps.includes(dropped), false, `maps must strip ${dropped}`);
+  }
+
+  for (const bad of [
+    "/data/local/tmp/libsubstrate.so",
+    "/data/data/com.saurik.substrate/lib",
+    "/system/framework/XposedBridge.jar",
+    "/data/adb/apatch/bin/apd",
+    "/data/data/eu.chainfire.suhide/lib.so",
+  ]) {
+    assert.equal(
+      paths.isSuspiciousReadlinkTarget(bad, "com.example.app"),
+      true,
+      `readlink must flag ${bad}`
+    );
+  }
+  for (const ok of [
+    "/data/user/0/com.example/files/substrate_demo.so",
+    "/data/app/com.example/lib/arm64/libmediapatch.so",
+    "/data/user/0/com.example/files/apatchwork",
+    "/data/data/com.example.app/files/cache",
+  ]) {
+    assert.equal(
+      paths.isSuspiciousReadlinkTarget(ok, "com.example.app"),
+      false,
+      `readlink must not false-positive on ${ok}`
+    );
+  }
+});
+
+test("acceptance: expanded classifyShellProbe covers root binaries, pm probes, and TracerPid", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  assert.equal(paths.TRACER_PID_ZERO_LINE, "TracerPid:\t0");
+
+  const directBins = [
+    ["magisk", "-v"],
+    ["/sbin/magisk", "--path"],
+    ["magisk64"],
+    ["magisk32"],
+    ["ksud", "-V"],
+    ["/data/adb/ksu/bin/ksud"],
+    ["apd", "-V"],
+    ["sh", "-c", "magisk -v"],
+  ];
+  for (const argv of directBins) {
+    const res = paths.classifyShellProbe(argv);
+    assert.equal(res?.action, "throw-enoent", `expected throw-enoent for ${JSON.stringify(argv)}`);
+    assert.equal(res?.kind, "root-probe");
+  }
+
+  const pmProbes = [
+    ["pm", "path", "com.topjohnwu.magisk"],
+    ["/system/bin/pm", "path", "me.weishu.kernelsu"],
+    ["sh", "-c", "pm path eu.chainfire.suhide"],
+    ["sh", "-c", "pm list packages | grep magisk"],
+    ["/system/bin/sh", "-c", "pm list packages | grep -iE 'ksu|kernelsu|supersu|xposed|lsposed'"],
+    ["sh", "-c", "pm list packages | awk '/apatch/'"],
+  ];
+  for (const argv of pmProbes) {
+    const res = paths.classifyShellProbe(argv);
+    assert.equal(res?.action, "exit-1", `expected exit-1 for ${JSON.stringify(argv)}`);
+    assert.equal(res?.kind, "root-probe");
+  }
+
+  assert.equal(paths.classifyShellProbe(["pm", "path", "com.android.settings"]), null);
+  assert.equal(paths.classifyShellProbe(["sh", "-c", "pm list packages | grep com.android.chrome"]), null);
+  assert.equal(paths.classifyShellProbe(["sh", "-c", "pm list packages | grep apatchwork"]), null);
+
+  const tracerProbes = [
+    ["sh", "-c", "cat /proc/self/status | grep TracerPid"],
+    ["sh", "-c", "cat /proc/12345/status | egrep -i TracerPid"],
+    ["sh", "-c", "grep TracerPid /proc/self/status"],
+    ["grep", "TracerPid", "/proc/999/status"],
+    ["cat /proc/self/status | grep TracerPid"],
+  ];
+  for (const argv of tracerProbes) {
+    const res = paths.classifyShellProbe(argv);
+    assert.equal(res?.action, "echo-prop", `expected echo-prop for ${JSON.stringify(argv)}`);
+    assert.equal(res?.kind, "anti-debug-probe");
+    assert.equal(res?.value, paths.TRACER_PID_ZERO_LINE);
+  }
+});
+
+test("acceptance: isPlausibleUserPtr guards low/null native pointers without allocating ptr()", async () => {
+  const { exports: fsAvoid } = await loadTsModuleInVm(
+    "src/avoidance/filesystem.ts",
+    {},
+    { mockJava: { use: () => { throw new Error("Java.use unused"); } } }
+  );
+
+  assert.equal(typeof fsAvoid.isPlausibleUserPtr, "function");
+  assert.equal(fsAvoid.isPlausibleUserPtr(null), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(undefined), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("", { isNull: true })), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("a", { baseAddr: 0x0 })), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("a", { baseAddr: 0x100 })), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("a", { baseAddr: 0xfff })), false);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("a", { baseAddr: 0x1000 })), true);
+  assert.equal(fsAvoid.isPlausibleUserPtr(makeBoundedMemoryPtr("a", { baseAddr: 0x7f12345678 })), true);
+});
+
+test("acceptance: Stage 2 static guardrails (R3, Bionic fork-safety, rootbeer.ts, deferred /proc arming)", () => {
+  const srcRoot = path.join(hooksRoot, "src");
+  const avoidanceDir = path.join(srcRoot, "avoidance");
+  const rootbeerPath = path.join(avoidanceDir, "rootbeer.ts");
+  assert.ok(fs.existsSync(rootbeerPath), "src/avoidance/rootbeer.ts must exist");
+
+  const srcFiles = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts")) srcFiles.push(full);
+    }
+  };
+  walk(srcRoot);
+
+  const forbiddenR3Tokens = [
+    "onReceivedSslError",
+    "owasp.sat.agoat",
+    "libnetworkcore",
+    "com.acomerclub.grupogigante",
+  ];
+
+  for (const file of srcFiles) {
+    const stripped = stripJsComments(fs.readFileSync(file, "utf8"));
+    for (const token of forbiddenR3Tokens) {
+      assert.equal(
+        stripped.includes(token),
+        false,
+        `${file} must never reference forbidden R3/TLS token ${token}`
+      );
+    }
+    if (file === avoidanceDir || file.startsWith(avoidanceDir + path.sep)) {
+      assert.equal(
+        /["'`]execv(?:e|p)?["'`]/.test(stripped),
+        false,
+        `${file} must never hook post-fork libc execve/execv/execvp`
+      );
+      assert.equal(
+        stripped.includes("UnixFileSystem"),
+        false,
+        `${file} must never hook private java.io.UnixFileSystem`
+      );
+    }
+  }
+
+  // Commit 096535d regression guardrail: setProcMaskingArmed(true) must NOT run before Java.perform()
+  const indexStripped = stripJsComments(
+    fs.readFileSync(path.join(srcRoot, "index.ts"), "utf8")
+  );
+  const javaPerformIdx = indexStripped.indexOf("Java.perform(");
+  assert.ok(javaPerformIdx >= 0, "src/index.ts must call Java.perform(");
+
+  const beforeJavaPerform = indexStripped.slice(0, javaPerformIdx);
+  const afterJavaPerform = indexStripped.slice(javaPerformIdx);
+  assert.equal(
+    beforeJavaPerform.includes("setProcMaskingArmed(true)"),
+    false,
+    "src/index.ts must NOT arm setProcMaskingArmed(true) before Java.perform()"
+  );
+  assert.ok(
+    beforeJavaPerform.includes("setProcMaskingArmed(!Java.available)"),
+    "src/index.ts must arm proc masking before Java.perform() only when !Java.available"
+  );
+
+  const javaHooksIdx = afterJavaPerform.indexOf("installRootAvoidanceJavaHooks(");
+  const armTrueIdx = afterJavaPerform.indexOf("setProcMaskingArmed(true)");
+  assert.ok(javaHooksIdx >= 0, "src/index.ts must call installRootAvoidanceJavaHooks() inside Java.perform()");
+  assert.ok(armTrueIdx > javaHooksIdx, "setProcMaskingArmed(true) must run after installRootAvoidanceJavaHooks()");
+});
+
+test("acceptance: avoidance/rootbeer.ts silent no-op when absent, verbatim root-probe & clean teardown when present", async () => {
+  // Case 1: Class absent -> silent no-op, zero warnings/errors
+  const sentAbsent = [];
+  const { exports: rbAbsent } = await loadTsModuleInVm(
+    "src/avoidance/rootbeer.ts",
+    {
+      send: (msg) => sentAbsent.push(msg),
+      recv: () => {},
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          throw new Error(`java.lang.ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+  assert.doesNotThrow(() => rbAbsent.installRootBeerJavaHooks());
+  assert.equal(sentAbsent.length, 0, "absent RootBeer class must not emit warnings or detections");
+
+  // Case 2: Class present -> hooks zero-arg & String overloads only, emits verbatim root-probe, restores on teardown
+  const sentPresent = [];
+  const zeroArgMethods = [
+    "isRooted",
+    "isRootedWithoutBusyBoxCheck",
+    "isRootedWithBusyBoxCheck",
+    "detectTestKeys",
+    "checkForSuBinary",
+    "checkForMagiskBinary",
+    "checkForBusyBoxBinary",
+    "checkForRWPaths",
+    "checkForDangerousProps",
+    "checkSuExists",
+    "checkForRootNative",
+    "detectRootManagementApps",
+    "detectPotentiallyDangerousApps",
+    "detectRootCloakingApps",
+  ];
+  const mockRootBeer = {};
+  for (const name of zeroArgMethods) {
+    mockRootBeer[name] = makeJavaMethodMock({ "": () => true });
+  }
+  mockRootBeer.checkForBinary = makeJavaMethodMock({
+    "java.lang.String": () => true,
+  });
+
+  const { exports: rbPresent } = await loadTsSnippetInVm(
+    `export { disposeAll } from "./src/common/runtime";
+     export { installRootBeerJavaHooks } from "./src/avoidance/rootbeer";`,
+    {
+      send: (msg) => sentPresent.push(msg),
+      recv: () => {},
+      Interceptor: { detachAll: () => {} },
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          if (cls === "com.scottyab.rootbeer.RootBeer") return mockRootBeer;
+          throw new Error(`ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+
+  rbPresent.installRootBeerJavaHooks();
+
+  for (const name of zeroArgMethods) {
+    assert.equal(
+      mockRootBeer[name].requestedSigs.includes("[Ljava.lang.String;"),
+      false,
+      `${name} must never touch object-array overload`
+    );
+    assert.equal(mockRootBeer[name].overload().invoke({}), false, `${name} must return false`);
+  }
+  assert.equal(
+    mockRootBeer.checkForBinary.overload("java.lang.String").invoke({}, "su"),
+    false
+  );
+
+  const dets = sentPresent.filter((m) => m.kind === "detection");
+  assert.ok(
+    dets.some((d) => d.detection_kind === "root-probe" && d.signal === "RootBeer.isRooted"),
+    "expected verbatim RootBeer.isRooted root-probe"
+  );
+  assert.ok(
+    dets.some(
+      (d) =>
+        d.detection_kind === "root-probe" &&
+        d.signal === "RootBeer.checkForBinary" &&
+        String(d.detail).includes("su")
+    ),
+    "expected verbatim RootBeer.checkForBinary root-probe with detail"
+  );
+
+  // Teardown restores original implementations
+  rbPresent.disposeAll();
+  assert.equal(mockRootBeer.isRooted.overload().implementation, null);
+  assert.equal(mockRootBeer.checkForBinary.overload("java.lang.String").implementation, null);
+});
+
+test("acceptance: avoidance/properties.ts Java hooks spoof ro.build.selinux, fingerprint, Debug, and Settings cleanly", async () => {
+  const sent = [];
+  let debuggerConnected = true;
+  let waitingForDebugger = true;
+  const settingsInts = { adb_enabled: 1, development_settings_enabled: 0, auto_time: 1 };
+  const settingsStrings = {
+    adb_enabled: "1",
+    development_settings_enabled: "0",
+    adb_wifi_enabled: "",
+    missing_key: null,
+  };
+  const sysProps = {
+    "ro.build.selinux": "0",
+    "ro.build.fingerprint": "google/kodiak/kodiak:17/BP1A/1:userdebug/test-keys",
+    "ro.product.model": "Pixel",
+  };
+
+  const mockBuild = {
+    TAGS: { value: "test-keys" },
+    TYPE: { value: "userdebug" },
+    FINGERPRINT: { value: "google/kodiak/kodiak:17/BP1A/1:userdebug/test-keys" },
+  };
+  const mockSysProps = {
+    get: makeJavaMethodMock({
+      "java.lang.String": (k) => sysProps[k] ?? "",
+      "java.lang.String,java.lang.String": (k, d) => sysProps[k] ?? d,
+    }),
+    getInt: makeJavaMethodMock({
+      "java.lang.String,int": (k, d) => (k in sysProps ? Number(sysProps[k]) : d),
+    }),
+    getBoolean: makeJavaMethodMock({
+      "java.lang.String,boolean": (_k, d) => d,
+    }),
+  };
+  const mockDebug = {
+    isDebuggerConnected: makeJavaMethodMock({ "": () => debuggerConnected }),
+    waitingForDebugger: makeJavaMethodMock({ "": () => waitingForDebugger }),
+  };
+  const makeSettingsMock = () => ({
+    getInt: makeJavaMethodMock({
+      "android.content.ContentResolver,java.lang.String": (_cr, k) => settingsInts[k] ?? 0,
+      "android.content.ContentResolver,java.lang.String,int": (_cr, k, d) =>
+        k in settingsInts ? settingsInts[k] : d,
+    }),
+    getString: makeJavaMethodMock({
+      "android.content.ContentResolver,java.lang.String": (_cr, k) =>
+        k in settingsStrings ? settingsStrings[k] : null,
+    }),
+  });
+  const mockGlobal = makeSettingsMock();
+  const mockSecure = makeSettingsMock();
+
+  const { exports: props } = await loadTsModuleInVm(
+    "src/avoidance/properties.ts",
+    {
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+    },
+    {
+      mockJava: {
+        use: (cls) => {
+          if (cls === "android.os.Build") return mockBuild;
+          if (cls === "android.os.SystemProperties") return mockSysProps;
+          if (cls === "android.os.Debug") return mockDebug;
+          if (cls === "android.provider.Settings$Global") return mockGlobal;
+          if (cls === "android.provider.Settings$Secure") return mockSecure;
+          throw new Error(`ClassNotFoundException: ${cls}`);
+        },
+      },
+    }
+  );
+
+  props.installPropertiesJavaHooks();
+
+  // Build fields & SystemProperties
+  assert.equal(mockBuild.TAGS.value, "release-keys");
+  assert.equal(mockBuild.TYPE.value, "user");
+  assert.equal(mockBuild.FINGERPRINT.value, "google/kodiak/kodiak:17/BP1A/1:user/release-keys");
+  assert.equal(mockSysProps.get.overload("java.lang.String").invoke({}, "ro.build.selinux"), "1");
+  assert.equal(
+    mockSysProps.get.overload("java.lang.String").invoke({}, "ro.build.fingerprint"),
+    "google/kodiak/kodiak:17/BP1A/1:user/release-keys"
+  );
+  assert.equal(mockSysProps.get.overload("java.lang.String").invoke({}, "ro.product.model"), "Pixel");
+
+  // Debug hooks: return false + emit anti-debug-probe only when real value was true
+  assert.equal(mockDebug.isDebuggerConnected.overload().invoke({}), false);
+  assert.equal(mockDebug.waitingForDebugger.overload().invoke({}), false);
+  const detCountAfterTrueDebug = sent.filter((m) => m.kind === "detection").length;
+  debuggerConnected = false;
+  waitingForDebugger = false;
+  assert.equal(mockDebug.isDebuggerConnected.overload().invoke({}), false);
+  assert.equal(mockDebug.waitingForDebugger.overload().invoke({}), false);
+  assert.equal(
+    sent.filter((m) => m.kind === "detection").length,
+    detCountAfterTrueDebug,
+    "Debug hooks must not emit detections when original value is already false"
+  );
+
+  // Settings$Global & Settings$Secure
+  const gInt2 = mockGlobal.getInt.overload("android.content.ContentResolver", "java.lang.String");
+  const gInt3 = mockGlobal.getInt.overload("android.content.ContentResolver", "java.lang.String", "int");
+  assert.equal(gInt2.invoke({}, null, "adb_enabled"), 0);
+  assert.equal(gInt3.invoke({}, null, "adb_enabled", 1), 0);
+  assert.equal(gInt2.invoke({}, null, "auto_time"), 1);
+
+  const sStr = mockSecure.getString.overload("android.content.ContentResolver", "java.lang.String");
+  assert.equal(sStr.invoke({}, null, "adb_enabled"), "0");
+  const detCountAfterEnabledSettings = sent.filter((m) => m.kind === "detection").length;
+  // Strictly preserve "0", "", and null untouched with zero detections
+  assert.equal(sStr.invoke({}, null, "development_settings_enabled"), "0");
+  assert.equal(sStr.invoke({}, null, "adb_wifi_enabled"), "");
+  assert.equal(sStr.invoke({}, null, "missing_key"), null);
+  settingsStrings.adb_wifi_enabled = null;
+  assert.equal(sStr.invoke({}, null, "adb_wifi_enabled"), null);
+  assert.equal(
+    sent.filter((m) => m.kind === "detection").length,
+    detCountAfterEnabledSettings,
+    "Settings.getString must preserve '0', '', and null untouched without emitting detections"
+  );
+
+  const dets = sent.filter((m) => m.kind === "detection");
+  assert.ok(dets.some((d) => d.detection_kind === "anti-debug-probe" && d.signal === "Debug.isDebuggerConnected"));
+  assert.ok(dets.some((d) => d.detection_kind === "anti-debug-probe" && d.signal === "Debug.waitingForDebugger"));
+  assert.ok(dets.some((d) => d.detection_kind === "root-probe" && d.detail === "ro.build.selinux"));
+  assert.ok(dets.some((d) => d.detection_kind === "root-probe" && d.detail === "ro.build.fingerprint"));
+  assert.ok(dets.some((d) => d.detection_kind === "root-probe" && d.detail === "adb_enabled"));
+});
+
+function makeFridaNativeHarness(exportImpls = {}, options = {}) {
+  let nextAddr = 0x100000;
+  let currentThreadId = options.initialThreadId ?? 1;
+  const hooks = new Map();
+  const exportAddrByName = new Map();
+  const fnByAddr = new Map();
+
+  const makePtrObj = (baseAddr, backingBuf = null, offset = 0, extra = {}) => {
+    const addr = baseAddr + offset;
+    const obj = {
+      _addr: addr,
+      _buf: backingBuf,
+      _offset: offset,
+      ...extra,
+      isNull: () => addr === 0,
+      add: (n) => makePtrObj(baseAddr, backingBuf, offset + Number(n), extra),
+      sub: (other) => {
+        const otherAddr = typeof other === "number" ? other : other._addr;
+        const diff = addr - otherAddr;
+        return {
+          toString: () => `0x${diff.toString(16)}`,
+          toUInt32: () => diff >>> 0,
+          toInt32: () => diff | 0,
+        };
+      },
+      compare: (other) => {
+        const otherAddr = typeof other === "number" ? other : other._addr;
+        return addr < otherAddr ? -1 : addr > otherAddr ? 1 : 0;
+      },
+      not: () => makePtrObj(-1),
+      toInt32: () => addr | 0,
+      toUInt32: () => addr >>> 0,
+      toNumber: () => addr,
+      toString: () => `0x${(addr >>> 0).toString(16)}`,
+      readU8: () => {
+        if (!backingBuf || offset < 0 || offset >= backingBuf.length) {
+          throw new Error(`Invalid readU8 at ${addr}`);
+        }
+        return backingBuf[offset];
+      },
+      writeU8: (v) => {
+        if (!backingBuf || offset < 0 || offset >= backingBuf.length) {
+          throw new Error(`Invalid writeU8 at ${addr}`);
+        }
+        backingBuf[offset] = v & 0xff;
+      },
+      readS32: () => {
+        if (!backingBuf || offset < 0 || offset + 4 > backingBuf.length) {
+          throw new Error(`Invalid readS32 at ${addr}`);
+        }
+        return backingBuf.readInt32LE(offset);
+      },
+      writeS32: (v) => {
+        if (!backingBuf || offset < 0 || offset + 4 > backingBuf.length) {
+          throw new Error(`Invalid writeS32 at ${addr}`);
+        }
+        backingBuf.writeInt32LE(v | 0, offset);
+      },
+      readByteArray: (len) => {
+        if (!backingBuf || offset < 0 || offset + len > backingBuf.length) {
+          throw new Error(`Invalid readByteArray(${len}) at offset=${offset}, bufLen=${backingBuf?.length}`);
+        }
+        const slice = backingBuf.subarray(offset, offset + len);
+        return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+      },
+      writeByteArray: (ab) => {
+        const src = ab instanceof Uint8Array ? ab : new Uint8Array(ab);
+        if (!backingBuf || offset < 0 || offset + src.length > backingBuf.length) {
+          throw new Error(`Buffer overflow in writeByteArray(${src.length}) > ${backingBuf?.length}`);
+        }
+        backingBuf.set(src, offset);
+      },
+      writeUtf8String: (str) => {
+        const bytes = Buffer.from(str, "utf8");
+        if (!backingBuf || offset < 0 || offset + bytes.length + 1 > backingBuf.length) {
+          throw new Error(
+            `Buffer overflow in writeUtf8String(${bytes.length + 1} bytes) > ${backingBuf?.length}`
+          );
+        }
+        bytes.copy(backingBuf, offset);
+        backingBuf[offset + bytes.length] = 0;
+      },
+      readNullTermUtf8: () => {
+        if (!backingBuf) return "";
+        const end = backingBuf.indexOf(0, offset);
+        return backingBuf.subarray(offset, end === -1 ? backingBuf.length : end).toString("utf8");
+      },
+    };
+    return obj;
+  };
+
+  const ptrFn = (v) => {
+    if (typeof v === "object" && v !== null && "_addr" in v) return v;
+    return makePtrObj(Number(v));
+  };
+
+  const alloc = (size) => {
+    const addr = nextAddr;
+    nextAddr += Math.max(size + 16, 64);
+    return makePtrObj(addr, Buffer.alloc(size));
+  };
+
+  const allocUtf8String = (str) => {
+    const buf = Buffer.from(`${str}\0`, "utf8");
+    const addr = nextAddr;
+    nextAddr += Math.max(buf.length + 16, 64);
+    return makePtrObj(addr, buf);
+  };
+
+  for (const [name, fn] of Object.entries(exportImpls)) {
+    const addr = nextAddr;
+    nextAddr += 64;
+    const p = makePtrObj(addr, null, 0, { _exportName: name });
+    exportAddrByName.set(name, p);
+    if (typeof fn === "function") {
+      fnByAddr.set(p.toString(), fn);
+    }
+  }
+
+  function NativeFunction(addrPtr) {
+    const fn = addrPtr?._callbackFn ?? fnByAddr.get(addrPtr.toString());
+    if (typeof fn !== "function") {
+      throw new Error(`No mocked NativeFunction for ${addrPtr}`);
+    }
+    return (...args) => fn(...args);
+  }
+
+  function NativeCallback(fn) {
+    const addr = nextAddr;
+    nextAddr += 64;
+    const p = makePtrObj(addr, null, 0, { _callbackFn: fn });
+    fnByAddr.set(p.toString(), fn);
+    return p;
+  }
+
+  const globals = {
+    ptr: ptrFn,
+    Memory: { alloc, allocUtf8String },
+    NativeFunction,
+    NativeCallback,
+    Process: {
+      arch: "arm64",
+      getCurrentThreadId: () => currentThreadId,
+      findRangeByAddress: () => null,
+      findModuleByName: (modName) =>
+        modName === "libc.so"
+          ? { findExportByName: (name) => exportAddrByName.get(name) ?? null }
+          : null,
+    },
+    Module: {
+      findGlobalExportByName: (name) => exportAddrByName.get(name) ?? null,
+      findExportByName: (_mod, name) => exportAddrByName.get(name) ?? null,
+    },
+    Interceptor: {
+      attach: (addrPtr, callbacks) => {
+        hooks.set(addrPtr.toString(), callbacks);
+      },
+      detachAll: () => {
+        hooks.clear();
+      },
+    },
+  };
+
+  const invokeHook = (name, args, origFn, threadId = 200) => {
+    const addrPtr = exportAddrByName.get(name);
+    const hook = addrPtr ? hooks.get(addrPtr.toString()) : undefined;
+    assert.ok(hook, `Expected Interceptor.attach hook on ${name}`);
+    const prevTid = currentThreadId;
+    currentThreadId = threadId;
+    try {
+      const ctx = { threadId };
+      const mutableArgs = [...args];
+      hook.onEnter?.call(ctx, mutableArgs);
+      let current = origFn(mutableArgs);
+      let replaced = false;
+      const retval = {
+        get _addr() { return current._addr; },
+        isNull: () => current.isNull(),
+        toInt32: () => current.toInt32(),
+        toUInt32: () => current.toUInt32(),
+        toString: () => current.toString(),
+        replace: (newVal) => {
+          current = ptrFn(newVal);
+          replaced = true;
+        },
+      };
+      hook.onLeave?.call(ctx, retval);
+      return { retval: current, args: mutableArgs, replaced };
+    } finally {
+      currentThreadId = prevTid;
+    }
+  };
+
+  return {
+    globals,
+    ptr: ptrFn,
+    alloc,
+    allocUtf8String,
+    invokeHook,
+    setThreadId: (tid) => { currentThreadId = tid; },
+  };
+}
+
+test("regression: proc_masking.ts native VM checks (nested FORTIFY open, O_PATH/O_DIRECTORY, dot-segments, lseek EOF vs truncated, PTRACE_TRACEME)", async () => {
+  const sent = [];
+  const fdContents = new Map();
+  const fdOffsets = new Map();
+  const lseekCalls = [];
+  const closeCalls = [];
+  let memfdCreateCalls = 0;
+  let nextMemfd = 100;
+  let errnoVal = 0;
+  let errnoPtr = null;
+
+  const harness = makeFridaNativeHarness({
+    read: (fd, bufPtr, count) => {
+      const spec = fdContents.get(fd);
+      if (!spec) return 0;
+      if (spec.infiniteChunk) {
+        const n = Math.min(Number(count), spec.infiniteChunk.length);
+        bufPtr.writeByteArray(spec.infiniteChunk.subarray(0, n));
+        return n;
+      }
+      const pos = fdOffsets.get(fd) ?? 0;
+      if (pos >= spec.bytes.length) return 0;
+      const n = Math.min(Number(count), spec.bytes.length - pos);
+      bufPtr.writeByteArray(spec.bytes.subarray(pos, pos + n));
+      fdOffsets.set(fd, pos + n);
+      return n;
+    },
+    write: (fd, bufPtr, count) => {
+      const n = Number(count);
+      const chunk = Buffer.from(bufPtr.readByteArray(n));
+      const existing = fdContents.get(fd)?.bytes ?? Buffer.alloc(0);
+      fdContents.set(fd, { bytes: Buffer.concat([existing, chunk]) });
+      return n;
+    },
+    lseek: (fd, offset, whence) => {
+      lseekCalls.push({ fd, offset: Number(offset), whence: Number(whence) });
+      if (Number(whence) === 0) fdOffsets.set(fd, Number(offset));
+      return Number(offset);
+    },
+    close: (fd) => {
+      closeCalls.push(fd);
+      return 0;
+    },
+    unlink: () => 0,
+    __errno: () => {
+      if (errnoPtr === null) errnoPtr = harness.alloc(4);
+      errnoPtr.writeS32(errnoVal);
+      return {
+        ...errnoPtr,
+        readS32: () => errnoVal,
+        writeS32: (v) => {
+          errnoVal = v;
+          errnoPtr.writeS32(v);
+        },
+      };
+    },
+    memfd_create: () => {
+      memfdCreateCalls += 1;
+      const mfd = nextMemfd++;
+      fdContents.set(mfd, { bytes: Buffer.alloc(0) });
+      fdOffsets.set(mfd, 0);
+      return mfd;
+    },
+    open: () => -1,
+    __open_2: () => -1,
+    openat: () => -1,
+    __openat: () => -1,
+    ptrace: () => -1,
+  });
+
+  const { exports: pm } = await loadTsModuleInVm(
+    "src/avoidance/proc_masking.ts",
+    {
+      ...harness.globals,
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+    },
+    { mockJava: { use: () => { throw new Error("Java unused"); } } }
+  );
+
+  const observed = [];
+  pm.setProcMaskingArmed(true);
+  pm.installProcMaskingNativeHooks({
+    fileOpenObserver: (api, p, flags) => observed.push({ api, path: p, flags }),
+  });
+
+  // 1. Nested FORTIFY __open_2 -> __openat calls fileOpenObserver EXACTLY ONCE
+  const dbPathPtr = harness.allocUtf8String("/data/user/0/com.example/files/app.db");
+  const nestedRes = harness.invokeHook(
+    "__open_2",
+    [dbPathPtr, harness.ptr(0)],
+    (outerArgs) =>
+      harness.invokeHook(
+        "__openat",
+        [harness.ptr(-100), outerArgs[0], outerArgs[1]],
+        () => harness.ptr(10),
+        200
+      ).retval,
+    200
+  );
+  assert.equal(nestedRes.retval.toInt32(), 10);
+  assert.equal(observed.length, 1, "nested __open_2 -> __openat must invoke fileOpenObserver once");
+  assert.equal(observed[0].path, "/data/user/0/com.example/files/app.db");
+
+  // 2. O_PATH (0x200000) and O_DIRECTORY (0x4000 / 0x10000) opens on /proc/self/maps skip /proc substitution
+  const mapsPathPtr = harness.allocUtf8String("/proc/self/maps");
+  for (const [flags, fd] of [
+    [0x200000, 11],
+    [0x4000, 12],
+    [0x10000, 13],
+  ]) {
+    fdContents.set(fd, { bytes: Buffer.from("7000-7001 r-xp 0000 fd:00 1 /memfd:frida-agent-64.so\n") });
+    fdOffsets.set(fd, 0);
+    const res = harness.invokeHook(
+      "openat",
+      [harness.ptr(-100), mapsPathPtr, harness.ptr(flags)],
+      () => harness.ptr(fd),
+      200
+    );
+    assert.equal(res.replaced, false, `flags=0x${flags.toString(16)} must skip /proc substitution`);
+    assert.equal(res.retval.toInt32(), fd);
+  }
+  assert.equal(memfdCreateCalls, 0);
+
+  // 3. Dot-segment paths /./proc/self/maps and /../proc/self/maps ARE caught and masked
+  const dirtyMaps =
+    "7000-7001 r-xp 0000 fd:00 1 /system/lib64/libc.so\n" +
+    "7002-7003 r-xp 0000 fd:00 2 /memfd:frida-agent-64.so (deleted)\n";
+  for (const [dotPath, origFd] of [
+    ["/./proc/self/maps", 20],
+    ["/../proc/self/maps", 21],
+  ]) {
+    fdContents.set(origFd, { bytes: Buffer.from(dirtyMaps, "utf8") });
+    fdOffsets.set(origFd, 0);
+    const res = harness.invokeHook(
+      "openat",
+      [harness.ptr(-100), harness.allocUtf8String(dotPath), harness.ptr(0)],
+      () => harness.ptr(origFd),
+      200
+    );
+    assert.equal(res.replaced, true, `${dotPath} must be substituted with filtered memfd`);
+    const replacedText = fdContents.get(res.retval.toInt32()).bytes.toString("utf8");
+    assert.ok(replacedText.includes("/system/lib64/libc.so"));
+    assert.equal(replacedText.includes("frida-agent"), false);
+  }
+  assert.equal(memfdCreateCalls, 2);
+
+  // 4a. lseek(0) zero-copy fast-path triggers on unchanged /proc reads reaching EOF
+  const memfdsBeforeFastPath = memfdCreateCalls;
+  const lseeksBeforeFastPath = lseekCalls.length;
+  fdContents.set(30, { bytes: Buffer.from("RenderThread\n", "utf8") });
+  fdOffsets.set(30, 0);
+  const fastRes = harness.invokeHook(
+    "openat",
+    [harness.ptr(-100), harness.allocUtf8String("/proc/self/task/42/comm"), harness.ptr(0)],
+    () => harness.ptr(30),
+    200
+  );
+  assert.equal(fastRes.replaced, false, "unchanged EOF /proc read must keep original fd via lseek(0)");
+  assert.equal(fastRes.retval.toInt32(), 30);
+  assert.equal(memfdCreateCalls, memfdsBeforeFastPath);
+  assert.equal(closeCalls.includes(30), false);
+  assert.ok(
+    lseekCalls.slice(lseeksBeforeFastPath).some((c) => c.fd === 30 && c.offset === 0 && c.whence === 0)
+  );
+
+  // 4b. Truncated read at PROC_READ_MAX_BYTES (!reachedEof) MUST NOT use lseek(0) fast-path
+  const memfdsBeforeTrunc = memfdCreateCalls;
+  const cleanLine = "7000-7001 r-xp 0000 fd:00 1 /system/lib64/libc.so\n";
+  const chunk16k = Buffer.from(cleanLine.repeat(Math.ceil(16384 / cleanLine.length)).slice(0, 16384), "utf8");
+  fdContents.set(31, { infiniteChunk: chunk16k });
+  const truncRes = harness.invokeHook(
+    "openat",
+    [harness.ptr(-100), mapsPathPtr, harness.ptr(0)],
+    () => harness.ptr(31),
+    200
+  );
+  assert.equal(truncRes.replaced, true, "truncated (!reachedEof) /proc read must substitute bounded memfd");
+  assert.equal(memfdCreateCalls, memfdsBeforeTrunc + 1);
+  assert.equal(closeCalls.includes(31), true);
+  assert.equal(fdContents.get(truncRes.retval.toInt32()).bytes.length, 4 * 1024 * 1024);
+
+  // 5. libc.ptrace: ONLY PTRACE_TRACEME (0) with ret < 0 replaces retval with 0 and clears errno
+  errnoVal = 1;
+  const tracemeRes = harness.invokeHook(
+    "ptrace",
+    [harness.ptr(0), harness.ptr(0)],
+    () => harness.ptr(-1),
+    200
+  );
+  assert.equal(tracemeRes.replaced, true);
+  assert.equal(tracemeRes.retval.toInt32(), 0);
+  assert.equal(errnoVal, 0);
+
+  for (const req of [16, 0x4206]) {
+    errnoVal = 1;
+    const otherRes = harness.invokeHook(
+      "ptrace",
+      [harness.ptr(req), harness.ptr(1234)],
+      () => harness.ptr(-1),
+      200
+    );
+    assert.equal(otherRes.replaced, false, `ptrace(req=${req}) must never mutate retval`);
+    assert.equal(otherRes.retval.toInt32(), -1);
+    assert.equal(errnoVal, 1, `ptrace(req=${req}) must never clear errno`);
+  }
+
+  const ptraceDets = sent.filter((m) => m.kind === "detection" && m.signal === "libc.ptrace");
+  assert.equal(ptraceDets.length, 3);
+  assert.ok(ptraceDets.every((d) => d.detection_kind === "anti-debug-probe"));
+});
+
+test("regression: properties.ts native VM checks (in-flight dispose trampoline safety & UTF-8 91-byte Bionic clamping)", async () => {
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = s.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i += 1;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Part A: propCallbackTrampoline sanitizes fingerprints AND survives in-flight disposeAll()
+  {
+    const sent = [];
+    const harness = makeFridaNativeHarness({
+      __system_property_get: () => 0,
+      __system_property_find: () => harness.ptr(0),
+      __system_property_read: () => 0,
+      __system_property_read_callback: () => {},
+    });
+
+    const { exports: mod } = await loadTsSnippetInVm(
+      `export { disposeAll } from "./src/common/runtime";
+       export { installPropertiesNativeHooks } from "./src/avoidance/properties";`,
+      {
+        ...harness.globals,
+        send: (msg) => sent.push(msg),
+        recv: () => {},
+      },
+      { mockJava: { use: () => { throw new Error("Java unused"); } } }
+    );
+
+    mod.installPropertiesNativeHooks();
+
+    const piPtr = harness.ptr(0x500000);
+    const propNamePtr = harness.allocUtf8String("ro.vendor.build.fingerprint");
+    harness.invokeHook("__system_property_find", [propNamePtr], () => piPtr, 300);
+
+    const received = [];
+    const origCbPtr = new harness.globals.NativeCallback((cookie, namePtr, valuePtr, serial) => {
+      received.push({
+        cookie,
+        name: namePtr.readNullTermUtf8(),
+        value: valuePtr.readNullTermUtf8(),
+        serial,
+      });
+    });
+    const cookiePtr = harness.ptr(0x600000);
+    const dirtyFp = "google/kodiak/kodiak:17/BP1A/1:userdebug/test-keys";
+
+    // Normal sanitized invocation through trampoline
+    harness.invokeHook(
+      "__system_property_read_callback",
+      [piPtr, origCbPtr, cookiePtr],
+      (args) => {
+        const trampolineFn = new harness.globals.NativeFunction(args[1]);
+        trampolineFn(args[2], propNamePtr, harness.allocUtf8String(dirtyFp), 7);
+        return harness.ptr(0);
+      },
+      300
+    );
+    assert.equal(received.length, 1);
+    assert.equal(received[0].value, "google/kodiak/kodiak:17/BP1A/1:user/release-keys");
+    assert.equal(received[0].serial, 7);
+    assert.ok(
+      sent.some(
+        (m) =>
+          m.kind === "detection" &&
+          m.signal === "libc.__system_property_read_callback" &&
+          m.detail === "ro.vendor.build.fingerprint"
+      )
+    );
+
+    // In-flight disposeAll() before trampoline fires: MUST still resolve origCb and forward untouched
+    harness.invokeHook(
+      "__system_property_read_callback",
+      [piPtr, origCbPtr, cookiePtr],
+      (args) => {
+        mod.disposeAll();
+        const trampolineFn = new harness.globals.NativeFunction(args[1]);
+        trampolineFn(args[2], propNamePtr, harness.allocUtf8String(dirtyFp), 9);
+        return harness.ptr(0);
+      },
+      300
+    );
+    assert.equal(received.length, 2, "in-flight trampoline must still invoke origCb after disposeAll()");
+    assert.equal(received[1].value, dirtyFp, "disposed trampoline must forward original value untouched");
+    assert.equal(received[1].serial, 9);
+  }
+
+  // Part B: Multi-byte UTF-8 clamping <= 91 bytes without splitting codepoints/surrogates or overflowing 92-byte Bionic buf
+  {
+    const harness = makeFridaNativeHarness({
+      __system_property_get: () => 0,
+      __system_property_find: () => harness.ptr(0),
+      __system_property_read: () => 0,
+      __system_property_read_callback: () => {},
+    });
+
+    const { exports: props } = await loadTsModuleInVm(
+      "src/avoidance/properties.ts",
+      {
+        ...harness.globals,
+        send: () => {},
+        recv: () => {},
+      },
+      { mockJava: { use: () => { throw new Error("Java unused"); } } }
+    );
+
+    props.installPropertiesNativeHooks();
+
+    const testCases = [
+      // 91 bytes in -> 94 bytes sanitized; byte 91 lands inside ASCII tail
+      { propName: "ro.build.fingerprint", input: "é".repeat(41) + "test-keys" },
+      // 91 bytes in -> 94 bytes sanitized; byte 91 lands mid-2-byte "é" (must clamp cleanly to 90 bytes)
+      { propName: "ro.system.build.fingerprint", input: "test-keys" + "é".repeat(41) },
+      // 91 bytes in -> 94 bytes sanitized; byte 91 lands mid-4-byte "🔥" surrogate pair (must clamp cleanly to 90 bytes)
+      { propName: "ro.product.build.fingerprint", input: "test-keys" + "aa" + "🔥".repeat(20) },
+    ];
+
+    for (const [idx, { propName, input: testSample }] of testCases.entries()) {
+      const namePtr = harness.allocUtf8String(propName);
+
+      // 1. __system_property_get with strict 92-byte Bionic buffer
+      const getBuf = harness.alloc(92);
+      const getRes = harness.invokeHook(
+        "__system_property_get",
+        [namePtr, getBuf],
+        () => {
+          const inBytes = Buffer.byteLength(testSample, "utf8");
+          assert.ok(inBytes <= 91, `input must fit 92-byte Bionic buf (got ${inBytes})`);
+          getBuf.writeUtf8String(testSample);
+          return harness.ptr(inBytes);
+        },
+        301
+      );
+      const getOut = getBuf.readNullTermUtf8();
+      const getByteLen = Buffer.byteLength(getOut, "utf8");
+      assert.ok(getByteLen <= 91, `__system_property_get exceeded 91 UTF-8 bytes: ${getByteLen}`);
+      assert.equal(getRes.retval.toInt32(), getByteLen, "__system_property_get retval must equal UTF-8 byte length");
+      assert.equal(hasLoneSurrogate(getOut), false, "must not split surrogate pair");
+      assert.equal(getOut.includes("\ufffd"), false, "must not produce replacement char");
+      assert.equal(Buffer.from(getOut, "utf8").toString("utf8"), getOut);
+
+      // 2. __system_property_read with strict 92-byte Bionic buffer
+      const pi = harness.ptr(0x510000 + idx * 0x100);
+      harness.invokeHook("__system_property_find", [namePtr], () => pi, 301);
+      const readBuf = harness.alloc(92);
+      const readRes = harness.invokeHook(
+        "__system_property_read",
+        [pi, harness.alloc(32), readBuf],
+        () => {
+          readBuf.writeUtf8String(testSample);
+          return harness.ptr(Buffer.byteLength(testSample, "utf8"));
+        },
+        301
+      );
+      const readOut = readBuf.readNullTermUtf8();
+      const readByteLen = Buffer.byteLength(readOut, "utf8");
+      assert.ok(readByteLen <= 91, `__system_property_read exceeded 91 UTF-8 bytes: ${readByteLen}`);
+      assert.equal(readRes.retval.toInt32(), readByteLen, "__system_property_read retval must equal UTF-8 byte length");
+      assert.equal(hasLoneSurrogate(readOut), false);
+      assert.equal(readOut.includes("\ufffd"), false);
+
+      // 3. __system_property_read_callback (propCallbackTrampoline)
+      let cbVal = null;
+      const origCb = new harness.globals.NativeCallback((_c, _n, vPtr) => {
+        cbVal = vPtr.readNullTermUtf8();
+      });
+      harness.invokeHook(
+        "__system_property_read_callback",
+        [pi, origCb, harness.ptr(0x610000)],
+        (args) => {
+          const trampolineFn = new harness.globals.NativeFunction(args[1]);
+          trampolineFn(args[2], namePtr, harness.allocUtf8String(testSample), 1);
+          return harness.ptr(0);
+        },
+        301
+      );
+      assert.ok(typeof cbVal === "string" && cbVal.length > 0);
+      const cbByteLen = Buffer.byteLength(cbVal, "utf8");
+      assert.ok(cbByteLen <= 91, `propCallbackTrampoline exceeded 91 UTF-8 bytes: ${cbByteLen}`);
+      assert.equal(hasLoneSurrogate(cbVal), false);
+      assert.equal(cbVal.includes("\ufffd"), false);
+      assert.notEqual(cbVal, testSample);
+    }
+  }
+});
+
+test("regression: classifyShellProbe rejects composite, subshell, and multiline expressions while keeping valid standalone probes", async () => {
+  const { exports: paths } = await loadTsModuleInVm("src/avoidance/paths.ts");
+
+  const bases = [
+    "pm list packages | grep magisk",
+    "mount | grep magisk",
+    "cat /proc/self/maps | grep frida",
+    "cat /proc/self/status | grep TracerPid",
+  ];
+
+  for (const base of bases) {
+    const compositeVariants = [
+      `${base}; id`,
+      `${base} && echo ok`,
+      `${base} || echo fallback`,
+      `${base} &`,
+      `${base} | wc -l`,
+      `${base} $(id)`,
+      `${base} \`id\``,
+      `${base}\necho done`,
+    ];
+    for (const expr of compositeVariants) {
+      assert.equal(
+        paths.classifyShellProbe(["sh", "-c", expr]),
+        null,
+        `composite/subshell/multiline expression must return null: ${JSON.stringify(expr)}`
+      );
+    }
+  }
+
+  // Valid standalone commands (including quoted alternations, 2>/dev/null, and || true / || :) still classify properly
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "pm list packages | grep -E 'magisk|ksu'"])?.action,
+    "exit-1"
+  );
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "mount | grep -iE 'magisk|ksu' 2>/dev/null"])?.action,
+    "exit-1"
+  );
+  assert.equal(
+    paths.classifyShellProbe(["sh", "-c", "cat /proc/self/maps | grep -iE 'frida|gum-js-loop' || true"])?.action,
+    "exit-1"
+  );
+  const tracerValid = paths.classifyShellProbe([
+    "sh",
+    "-c",
+    "cat /proc/self/status | grep TracerPid 2>/dev/null || :",
+  ]);
+  assert.equal(tracerValid?.action, "echo-prop");
+  assert.equal(tracerValid?.kind, "anti-debug-probe");
+  assert.equal(tracerValid?.value, paths.TRACER_PID_ZERO_LINE);
+});
+
+test("codeshare_compat exposes globalThis.Java and Frida 16->17 Module/Memory shims cleanly", async () => {
+  const sent = [];
+  const fakeLibcOpen = { isNull: () => false, label: "libc!open" };
+  const fakeGlobalSym = { isNull: () => false, label: "global!fopen" };
+  const fakeBase = { isNull: () => false, label: "libc!base" };
+  const fakeModule = {
+    findGlobalExportByName: (name) => (name === "fopen" ? fakeGlobalSym : null),
+  };
+  const fakeMemory = {};
+  const fakeProcess = {
+    findModuleByName: (modName) =>
+      modName === "libc.so"
+        ? {
+            base: fakeBase,
+            findExportByName: (name) => (name === "open" ? fakeLibcOpen : null),
+          }
+        : null,
+  };
+  const fakeJavaBridge = { available: true, perform: () => {} };
+
+  const { exports: compat, sandbox } = await loadTsModuleInVm("src/codeshare_compat.ts", {
+    send: (msg) => sent.push(msg),
+    Module: fakeModule,
+    Memory: fakeMemory,
+    Process: fakeProcess,
+  });
+
+  compat.prepareCodeShareRuntime(fakeJavaBridge);
+
+  assert.equal(sandbox.Java, fakeJavaBridge);
+  assert.equal(fakeModule.findExportByName("libc.so", "open"), fakeLibcOpen);
+  assert.equal(fakeModule.findExportByName(null, "fopen"), fakeGlobalSym);
+  assert.equal(fakeModule.findExportByName("missing.so", "open"), null);
+  assert.equal(fakeModule.getExportByName("libc.so", "open"), fakeLibcOpen);
+  assert.throws(() => fakeModule.getExportByName("libc.so", "missing"));
+  assert.equal(fakeModule.findBaseAddress("libc.so"), fakeBase);
+  assert.equal(fakeModule.getBaseAddress("libc.so"), fakeBase);
+
+  const fakePtr = {
+    readUtf8String: (len) => `utf8:${len ?? "all"}`,
+    readCString: () => "cstr",
+    writeUtf8String: (s) => `wrote:${s}`,
+  };
+  assert.equal(fakeMemory.readUtf8String(fakePtr, 16), "utf8:16");
+  assert.equal(fakeMemory.readCString(fakePtr), "cstr");
+  assert.equal(fakeMemory.writeUtf8String(fakePtr, "ok"), "wrote:ok");
+
+  compat.notifyCodeShareStatus("ravanmalik13/bypass-all-root-detection--methods", "loaded");
+  const batches = sent.filter((m) => m.kind === "batch");
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].events[0].category, "codeshare");
+  assert.equal(batches[0].events[0].api, "CodeShare.loaded");
+  assert.equal(
+    batches[0].events[0].args.script,
+    "ravanmalik13/bypass-all-root-detection--methods"
+  );
 });

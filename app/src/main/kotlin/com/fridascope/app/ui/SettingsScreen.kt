@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -17,9 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -55,12 +56,14 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     vm: FridaScopeViewModel,
-    onBack: () -> Unit,
     onOpenAbout: () -> Unit,
+    onOpenCodeShare: () -> Unit = {},
 ) {
     val avoidRootDetection by vm.avoidRootDetection.collectAsStateWithLifecycle()
     val captureNetworkBodies by vm.captureNetworkBodies.collectAsStateWithLifecycle()
     val fridaPort by vm.fridaPort.collectAsStateWithLifecycle()
+    val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
+    val enabledCodeShareCount = remember(codeShareLibrary) { codeShareLibrary.count { it.enabled } }
     var portDraft by remember(fridaPort) { mutableStateOf(fridaPort.toString()) }
     val parsedPort = AppPreferences.parseValidPort(portDraft)
     val portInvalid = portDraft.isNotBlank() && parsedPort == null
@@ -69,6 +72,7 @@ fun SettingsScreen(
 
     Scaffold(
         containerColor = FridaColors.Background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     ) { innerPadding ->
         Column(
@@ -79,29 +83,13 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Top Bar: Back + Title
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onBack,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                    )
-                    Text("Back", style = MaterialTheme.typography.labelMedium)
-                }
-                Text(
-                    text = "Settings",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = FridaColors.TextPrimary,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            // Top Bar: Title
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.headlineSmall,
+                color = FridaColors.TextPrimary,
+                fontWeight = FontWeight.Bold,
+            )
 
             // Instrumentation section
             Text(
@@ -349,6 +337,55 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Frida CodeShare scripts library link
+            Surface(
+                color = FridaColors.Surface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, FridaColors.SurfaceBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenCodeShare),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = "Frida CodeShare",
+                            tint = if (enabledCodeShareCount > 0) FridaColors.Primary else FridaColors.Secondary,
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Frida CodeShare Scripts",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = FridaColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "$enabledCodeShareCount active · ${codeShareLibrary.size} saved · codeshare.frida.re",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (enabledCodeShareCount > 0) FridaColors.Primary else FridaColors.TextMuted,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open Frida CodeShare",
+                        tint = FridaColors.TextMuted,
+                    )
                 }
             }
 

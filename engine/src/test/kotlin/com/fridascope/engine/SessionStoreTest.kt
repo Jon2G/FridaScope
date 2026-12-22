@@ -120,6 +120,7 @@ class SessionStoreTest {
             "detections",
             "dropped_events",
             "avoid_root_detection",
+            "codeshare_scripts",
         )
         assertEquals(expectedKeys, jsonObj.keys)
         assertTrue(jsonObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
@@ -201,8 +202,9 @@ class SessionStoreTest {
         )
         val reExported = assertNotNull(engine.exportSessionJson("legacy_v010_sess"))
         val reExportedObj = Json.parseToJsonElement(reExported).jsonObject
-        assertEquals(11, reExportedObj.keys.size)
+        assertEquals(12, reExportedObj.keys.size)
         assertFalse(reExportedObj.getValue("avoid_root_detection").jsonPrimitive.boolean)
+        assertTrue(loaded.codeShareScripts.isEmpty())
     }
 
     @Test
@@ -497,6 +499,7 @@ class SessionStoreTest {
                 "detections",
                 "dropped_events",
                 "avoid_root_detection",
+                "codeshare_scripts",
             ),
             parsedObj.keys,
         )

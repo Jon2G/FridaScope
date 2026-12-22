@@ -54,7 +54,10 @@ object ReportParityChecker {
         "dropped_events",
     )
 
-    private val canonicalTopLevelKeys = requiredTopLevelKeys + "avoid_root_detection"
+    private val canonicalTopLevelKeys = requiredTopLevelKeys + setOf(
+        "avoid_root_detection",
+        "codeshare_scripts",
+    )
 
     private val expectedSummaryKeys = setOf("by_category", "hosts")
 
@@ -136,6 +139,11 @@ object ReportParityChecker {
         if (standalone.avoidRootDetection != pc.avoidRootDetection) {
             differences.add(
                 "avoid_root_detection differs: standalone=${standalone.avoidRootDetection} vs pc=${pc.avoidRootDetection}"
+            )
+        }
+        if (standalone.codeShareScripts != pc.codeShareScripts) {
+            differences.add(
+                "codeshare_scripts differs: standalone=${standalone.codeShareScripts} vs pc=${pc.codeShareScripts}"
             )
         }
 

@@ -1,5 +1,6 @@
 package com.fridascope.engine
 
+import com.fridascope.engine.detection.DetectionObserver
 import com.fridascope.engine.hooks.HookAssetLoader
 import com.fridascope.engine.jni.FridaNativeBridge
 import com.fridascope.engine.jni.NativeSessionCallback
@@ -737,6 +738,102 @@ class TraceEngineTest {
             assertEquals(1, engine.listSavedSessions().size)
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectionObserverDefaultsTo1024AndRetainsCriticalFaultsMonotonicallyUnderProbeSaturation() {
+        assertEquals(1024, DetectionObserver.DEFAULT_MAX_RECORDS)
+        assertEquals(16, DetectionObserver.CRITICAL_HEADROOM)
+
+        // Default capacity holds 1024 probes and drops the 1025th non-critical probe.
+        val defaultObserver = DetectionObserver()
+        for (i in 1..1030) {
+            defaultObserver.recordProbe(i.toDouble(), "root-probe", "libc.access", "/system/bin/su#$i")
+        }
+        val defaultSnap = defaultObserver.snapshot()
+        assertEquals(1024, defaultSnap.size)
+        assertEquals("/system/bin/su#1", defaultSnap.first().detail)
+        assertEquals("/system/bin/su#1024", defaultSnap.last().detail)
+
+        // Critical faults (session-detach, session-start-error, script-error) are never dropped under
+        // probe saturation and preserve monotonic timestamps via remove-and-append.
+        val observer = DetectionObserver(maxRecords = 5)
+        for (i in 1..10) {
+            observer.recordProbe(i.toDouble(), "root-probe", "File.exists", "/probe/$i")
+        }
+        assertEquals(5, observer.snapshot().size)
+
+        observer.recordScriptError(20.0, "TypeError in hook")
+        observer.recordStartError(25.0, "spawn failure")
+        observer.recordDetach(30.0, "process-terminated", "SIGSEGV")
+
+        val snap = observer.snapshot()
+        assertEquals(5, snap.size)
+        assertEquals(listOf(1.0, 2.0, 20.0, 25.0, 30.0), snap.map { it.t })
+        assertEquals(
+            listOf("root-probe", "root-probe", "script-error", "session-start-error", "session-detach"),
+            snap.map { it.kind },
+        )
+        assertEquals("process-terminated", snap.last().signal)
+        assertEquals("SIGSEGV", snap.last().detail)
+
+        // Further normal probes after saturation are still ignored and never displace critical faults.
+        observer.recordProbe(31.0, "frida-probe", "libc.open", "/proc/self/maps")
+        assertEquals(snap, observer.snapshot())
+
+        // Application-requested detaches continue to be ignored.
+        observer.recordDetach(32.0, "application-requested", "")
+        assertEquals(snap, observer.snapshot())
+    }
+
+    @Test
+    fun detectionObserverAllowsCriticalHeadroomWhenAllSlotsAreCriticalFaults() {
+        val observer = DetectionObserver(maxRecords = 2)
+        // Fill base slots with critical faults, then push beyond maxRecords + CRITICAL_HEADROOM.
+        for (i in 1..25) {
+            observer.recordScriptError(i.toDouble(), "err#$i")
+        }
+        val snap = observer.snapshot()
+        assertEquals(2 + DetectionObserver.CRITICAL_HEADROOM, snap.size)
+        assertEquals((1..18).map { it.toDouble() }, snap.map { it.t })
+        assertEquals("err#1", snap.first().detail)
+        assertEquals("err#18", snap.last().detail)
+    }
+
+    @Test
+    fun traceEngineRetainsUnexpectedDetachAfterProbeSaturation() {
+        val fake = FakeTransport()
+        var fakeNanos = 1_000_000_000L
+        val engine = TraceEngine(
+            transport = fake,
+            scriptLoader = { "// stub" },
+            clockNanos = { fakeNanos },
+        )
+
+        assertTrue(engine.startTrace("com.fridascope.fixture", AttachMode.SPAWN, HookProfile.ALL).isSuccess)
+        val cb = assertNotNull(fake.lastCallback)
+
+        for (i in 1..(DetectionObserver.DEFAULT_MAX_RECORDS + 50)) {
+            fakeNanos += 1_000_000L
+            cb.onScriptMessage(
+                """{"type":"send","payload":{"kind":"detection","detection_kind":"root-probe","signal":"libc.open","detail":"/system/bin/su#$i"}}"""
+            )
+        }
+        fakeNanos += 1_000_000_000L
+        cb.onSessionDetached("process-terminated", "target exited after probe burst")
+
+        val detections = engine.state.value.detections
+        assertEquals(DetectionObserver.DEFAULT_MAX_RECORDS, detections.size)
+        assertEquals("session-detach", detections.last().kind)
+        assertEquals("process-terminated", detections.last().signal)
+        assertEquals("target exited after probe burst", detections.last().detail)
+        // Verify timestamps remain monotonically non-decreasing.
+        for (i in 1 until detections.size) {
+            assertTrue(
+                detections[i].t >= detections[i - 1].t,
+                "Expected monotonic timestamps at index $i: ${detections[i - 1].t} -> ${detections[i].t}",
+            )
         }
     }
 }

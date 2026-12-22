@@ -4,6 +4,8 @@ import android.app.Application
 import android.util.Log
 import com.fridascope.app.storage.SqlitePayloadStore
 import com.fridascope.engine.TraceEngine
+import com.fridascope.engine.codeshare.CodeShareClient
+import com.fridascope.engine.codeshare.CodeShareStore
 import com.fridascope.engine.persistence.SessionStore
 import com.fridascope.engine.text.EngineLogger
 import java.io.File
@@ -33,6 +35,14 @@ class FridaScopeApplication : Application() {
                 runCatching { payloadStore.deleteSessionBodies(prunedSessionId) }
             },
         )
+    }
+
+    val codeShareStore: CodeShareStore by lazy {
+        CodeShareStore(File(filesDir, "codeshare"))
+    }
+
+    val codeShareClient: CodeShareClient by lazy {
+        CodeShareClient()
     }
 
     val traceEngine: TraceEngine by lazy {

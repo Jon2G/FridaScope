@@ -1,6 +1,7 @@
 package com.fridascope.engine
 
 import com.fridascope.engine.aggregation.EventAggregator
+import com.fridascope.engine.codeshare.CachedCodeShareScript
 import com.fridascope.engine.detection.DetectionObserver
 import com.fridascope.engine.hooks.HookAssetLoader
 import com.fridascope.engine.jni.FridaNativeBridge
@@ -100,6 +101,7 @@ class TraceEngine(
     private var currentProfiles: Set<HookProfile> = HookProfile.ALL
     private var currentAvoidRootDetection: Boolean = false
     private var currentCaptureNetworkBodies: Boolean = true
+    private var currentCodeShareSlugs: List<String> = emptyList()
     private var startedAtNanos: Long = 0L
     private var dirtyVersion: Long = 0L
     private var lastFlushedVersion: Long = -1L
@@ -139,6 +141,7 @@ class TraceEngine(
         address: String = DEFAULT_FRIDA_ADDRESS,
         avoidRootDetection: Boolean = false,
         captureNetworkBodies: Boolean = true,
+        codeShareScripts: List<CachedCodeShareScript> = emptyList(),
     ): Result<String> = startTrace(
         packageName = packageName,
         attachMode = attachMode,
@@ -146,6 +149,7 @@ class TraceEngine(
         address = address,
         avoidRootDetection = avoidRootDetection,
         captureNetworkBodies = captureNetworkBodies,
+        codeShareScripts = codeShareScripts,
     )
 
     fun startTrace(
@@ -155,6 +159,7 @@ class TraceEngine(
         address: String = DEFAULT_FRIDA_ADDRESS,
         avoidRootDetection: Boolean = false,
         captureNetworkBodies: Boolean = true,
+        codeShareScripts: List<CachedCodeShareScript> = emptyList(),
     ): Result<String> {
         val trimmedPkg = packageName.trim()
         if (trimmedPkg.isEmpty()) {
@@ -193,6 +198,7 @@ class TraceEngine(
             currentProfiles = effectiveProfiles
             currentAvoidRootDetection = avoidRootDetection
             currentCaptureNetworkBodies = captureNetworkBodies
+            currentCodeShareSlugs = codeShareScripts.map { it.fullSlug }
             startedAtNanos = clockNanos()
             dirtyVersion = 1L
             lastFlushedVersion = 0L
@@ -208,13 +214,19 @@ class TraceEngine(
                 profiles = effectiveProfiles,
                 avoidRootDetection = avoidRootDetection,
                 captureNetworkBodies = captureNetworkBodies,
+                codeShareScripts = currentCodeShareSlugs,
             )
         }
 
         return runCatching {
-            val scriptSource = scriptLoader?.invoke(effectiveProfiles)
+            val baseScript = scriptLoader?.invoke(effectiveProfiles)
                 ?: scriptLoaderWithOptions?.invoke(effectiveProfiles, avoidRootDetection)
                 ?: scriptLoaderWithFullOptions(effectiveProfiles, avoidRootDetection, captureNetworkBodies)
+            val scriptSource = if (codeShareScripts.isEmpty()) {
+                baseScript
+            } else {
+                baseScript + HookAssetLoader.buildCodeShareAppendix(codeShareScripts)
+            }
             val callback = object : NativeSessionCallback {
                 override fun onScriptMessage(messageJson: String) {
                     handleFridaMessage(sessionId, messageJson)
@@ -533,6 +545,22 @@ class TraceEngine(
                             else -> payloadEl.toString()
                         }
                         logger.info(TAG, "agent: $logText")
+                        if (currentCodeShareSlugs.isNotEmpty() && logText.isNotBlank()) {
+                            val level = root["level"]?.jsonPrimitive?.contentOrNull?.trim()
+                                ?.ifBlank { "info" } ?: "info"
+                            aggregator.record(
+                                timestampSeconds = elapsedSeconds(),
+                                category = "codeshare",
+                                api = "CodeShare.log",
+                                args = TextBounds.boundArgs(
+                                    mapOf(
+                                        "level" to level,
+                                        "message" to TextBounds.truncate(logText, maxLength = 1024),
+                                    ),
+                                ),
+                            )
+                            dirtyVersion += 1L
+                        }
                     }
                 }
                 publishSnapshot(_state.value.status, pid = activeSession?.pid, error = _state.value.lastError)
@@ -733,6 +761,7 @@ class TraceEngine(
             detections = detections.snapshot(),
             droppedEvents = aggregator.droppedEvents(),
             avoidRootDetection = currentAvoidRootDetection,
+            codeShareScripts = currentCodeShareSlugs,
         )
     }
 
@@ -754,6 +783,7 @@ class TraceEngine(
             profiles = currentProfiles,
             avoidRootDetection = currentAvoidRootDetection,
             captureNetworkBodies = currentCaptureNetworkBodies,
+            codeShareScripts = currentCodeShareSlugs,
             events = report?.events ?: emptyList(),
             summary = report?.summary ?: SessionSummary(),
             detections = report?.detections ?: emptyList(),

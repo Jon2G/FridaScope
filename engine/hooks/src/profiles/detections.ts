@@ -60,7 +60,12 @@ export function installDetectionJavaHooks(options?: {
   }
 }
 
-export function installDetectionNativeHooks(): void {
+export function installDetectionNativeHooks(options?: {
+  skipPtrace?: boolean;
+}): void {
+  if (options?.skipPtrace) {
+    return;
+  }
   const ptracePtr = findNativeExport(["libc.so"], "ptrace");
   if (ptracePtr === null) {
     emitWarning("Native export libc.so!ptrace not found; ptrace detection observer skipped.");

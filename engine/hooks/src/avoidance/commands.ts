@@ -8,9 +8,11 @@ import {
   safeReadUtf8,
   safeStr,
 } from "../common/runtime";
+import { isPlausibleUserPtr } from "./filesystem";
 import {
   SPOOFED_SYSTEM_PROPERTIES,
   ShellProbeAction,
+  TRACER_PID_ZERO_LINE,
   classifyShellProbe,
 } from "./paths";
 
@@ -39,6 +41,10 @@ function initStaticCommandPtrs(): void {
         Memory.allocUtf8String(`printf '%s\\n' '${val}'`)
       );
     }
+    staticEchoCmdPtrs.set(
+      TRACER_PID_ZERO_LINE,
+      Memory.allocUtf8String("printf 'TracerPid:\\t0\\n'")
+    );
   }
 }
 
@@ -93,8 +99,9 @@ export function installCommandsJavaHooks(): void {
       );
 
       if (probe.action === "throw-enoent") {
+        const prog = probe.detail.split(/\s+/)[0] || "su";
         throw IOException.$new(
-          'Cannot run program "su": error=2, No such file or directory'
+          `Cannot run program "${prog}": error=2, No such file or directory`
         );
       }
 
@@ -110,11 +117,11 @@ export function installCommandsJavaHooks(): void {
           ]);
         }
         if (probe.action === "echo-prop") {
-          return runReplacement([
-            "/system/bin/sh",
-            "-c",
-            `printf '%s\\n' '${probe.value}'`,
-          ]);
+          const shellCmd =
+            probe.value === TRACER_PID_ZERO_LINE
+              ? "printf 'TracerPid:\\t0\\n'"
+              : `printf '%s\\n' '${probe.value}'`;
+          return runReplacement(["/system/bin/sh", "-c", shellCmd]);
         }
       } catch (err) {
         emitWarning(
@@ -157,7 +164,7 @@ export function installCommandsNativeHooks(): void {
           if (isDisposed()) return;
           try {
             const cmdPtr = args[0];
-            if (cmdPtr.isNull()) return;
+            if (!isPlausibleUserPtr(cmdPtr)) return;
             const cmd = safeReadUtf8(cmdPtr, MAX_CMD_READ_BYTES);
             if (!cmd) return;
 

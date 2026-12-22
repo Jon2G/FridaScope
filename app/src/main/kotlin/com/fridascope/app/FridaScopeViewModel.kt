@@ -8,6 +8,9 @@ import com.fridascope.app.root.RootFridaServerManager
 import com.fridascope.app.root.ServerDiagnostics
 import com.fridascope.app.root.ServerHealthKind
 import com.fridascope.app.service.TraceForegroundService
+import com.fridascope.engine.codeshare.CachedCodeShareScript
+import com.fridascope.engine.codeshare.CodeShareClient
+import com.fridascope.engine.codeshare.CodeShareSummary
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.EngineSnapshot
 import com.fridascope.engine.model.HookProfile
@@ -18,6 +21,7 @@ import com.fridascope.engine.model.TraceEvent
 import com.fridascope.engine.model.TraceStatus
 import com.fridascope.engine.persistence.StoredPayload
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +38,8 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val app = application as FridaScopeApplication
     private val logger = app.logger
     private val engine = app.traceEngine
+    private val codeShareStore = app.codeShareStore
+    private val codeShareClient = app.codeShareClient
 
     private val catalogRepository = AppCatalogRepository(application)
     private val appPreferences = AppPreferences(application)
@@ -66,6 +72,9 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _isLoadingApps = MutableStateFlow(true)
     val isLoadingApps: StateFlow<Boolean> = _isLoadingApps.asStateFlow()
+
+    private val _isRefreshingApps = MutableStateFlow(false)
+    val isRefreshingApps: StateFlow<Boolean> = _isRefreshingApps.asStateFlow()
 
     private val _recentPackages = MutableStateFlow<List<String>>(emptyList())
     val recentPackages: StateFlow<List<String>> = _recentPackages.asStateFlow()
@@ -127,12 +136,39 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
     private val _viewingSavedSession = MutableStateFlow<SessionReport?>(null)
     val viewingSavedSession: StateFlow<SessionReport?> = _viewingSavedSession.asStateFlow()
 
+    private val _codeShareLibrary = MutableStateFlow<List<CachedCodeShareScript>>(emptyList())
+    val codeShareLibrary: StateFlow<List<CachedCodeShareScript>> = _codeShareLibrary.asStateFlow()
+
+    private val _codeShareSearchQuery = MutableStateFlow("")
+    val codeShareSearchQuery: StateFlow<String> = _codeShareSearchQuery.asStateFlow()
+
+    private val _codeShareSearchResults = MutableStateFlow<List<CodeShareSummary>>(emptyList())
+    val codeShareSearchResults: StateFlow<List<CodeShareSummary>> = _codeShareSearchResults.asStateFlow()
+
+    private val _codeShareSearching = MutableStateFlow(false)
+    val codeShareSearching: StateFlow<Boolean> = _codeShareSearching.asStateFlow()
+
+    private val _codeShareBusySlug = MutableStateFlow<String?>(null)
+    val codeShareBusySlug: StateFlow<String?> = _codeShareBusySlug.asStateFlow()
+
+    private val _codeShareError = MutableStateFlow<String?>(null)
+    val codeShareError: StateFlow<String?> = _codeShareError.asStateFlow()
+
+    private val _codeShareStatusMessage = MutableStateFlow<String?>(null)
+    val codeShareStatusMessage: StateFlow<String?> = _codeShareStatusMessage.asStateFlow()
+
+    private val _codeSharePreviewScript = MutableStateFlow<CachedCodeShareScript?>(null)
+    val codeSharePreviewScript: StateFlow<CachedCodeShareScript?> = _codeSharePreviewScript.asStateFlow()
+
+    private var codeShareSearchLoadedOnce = false
+
     init {
         _recentPackages.value = catalogRepository.loadRecents()
         val livePkg = engine.state.value.packageName
         if (livePkg.isNotBlank()) {
             _selectedPackage.value = livePkg
         }
+        refreshCodeShareLibrary()
         refreshInstalledApps()
         refreshSavedSessions()
         checkServerHealth()
@@ -166,6 +202,30 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
             val apps = runCatching { catalogRepository.loadInstalledApps() }.getOrDefault(emptyList())
             _installedApps.value = apps
             _isLoadingApps.value = false
+        }
+    }
+
+    fun pullRefreshApps() {
+        if (_isRefreshingApps.value) return
+        viewModelScope.launch {
+            _isRefreshingApps.value = true
+            try {
+                val appsDeferred = async {
+                    runCatching { catalogRepository.loadInstalledApps() }.getOrNull()
+                }
+                val pidsDeferred = async(Dispatchers.IO) {
+                    engine.listRunningProcesses(fridaAddress()).getOrNull()
+                }
+                appsDeferred.await()?.let { apps ->
+                    _installedApps.value = apps
+                }
+                pidsDeferred.await()?.let { processes ->
+                    _runningPids.value = mapRunningPids(processes)
+                }
+            } finally {
+                _isRefreshingApps.value = false
+                _isLoadingApps.value = false
+            }
         }
     }
 
@@ -334,9 +394,153 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
             runCatching { engine.hasStoredBodies(effectiveSid) }.getOrDefault(false)
         }
 
+    fun refreshCodeShareLibrary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _codeShareLibrary.value = runCatching { codeShareStore.listScripts() }.getOrDefault(emptyList())
+        }
+    }
+
+    fun updateCodeShareSearchQuery(query: String) {
+        _codeShareSearchQuery.value = query
+    }
+
+    fun clearCodeShareStatusMessage() {
+        _codeShareStatusMessage.value = null
+    }
+
+    fun ensureInitialCodeShareBrowseLoaded() {
+        if (codeShareSearchLoadedOnce || _codeShareSearching.value) return
+        searchCodeShare("Popular")
+    }
+
+    fun searchCodeShare(query: String = _codeShareSearchQuery.value) {
+        val trimmed = query.trim()
+        viewModelScope.launch(Dispatchers.IO) {
+            _codeShareSearching.value = true
+            _codeShareError.value = null
+            try {
+                val result = if (trimmed.isEmpty() || trimmed.equals("Popular", ignoreCase = true)) {
+                    codeShareClient.browsePopular(page = 1)
+                } else {
+                    codeShareClient.search(trimmed)
+                }
+                result.fold(
+                    onSuccess = { list ->
+                        codeShareSearchLoadedOnce = true
+                        _codeShareSearchResults.value = list
+                        if (list.isEmpty()) {
+                            _codeShareError.value = "No CodeShare scripts matched \"$trimmed\"."
+                        }
+                    },
+                    onFailure = { err ->
+                        _codeShareError.value = err.message ?: "Failed to query codeshare.frida.re"
+                    },
+                )
+            } finally {
+                _codeShareSearching.value = false
+            }
+        }
+    }
+
+    fun fetchCodeShareScript(
+        rawInput: String,
+        enableImmediately: Boolean = true,
+        openPreview: Boolean = false,
+    ) {
+        val parsed = CodeShareClient.parseSlug(rawInput)
+        if (parsed == null) {
+            _codeShareError.value = "Invalid CodeShare reference \"$rawInput\" (use owner/slug or CodeShare URL)"
+            return
+        }
+        val slugKey = "${parsed.first}/${parsed.second}"
+        viewModelScope.launch(Dispatchers.IO) {
+            _codeShareBusySlug.value = slugKey
+            _codeShareError.value = null
+            try {
+                val existing = codeShareStore.getScript(slugKey)
+                val result = codeShareClient.fetchProject(parsed.first, parsed.second)
+                result.fold(
+                    onSuccess = { fetched ->
+                        val effectiveEnabled = if (enableImmediately) true else (existing?.enabled ?: false)
+                        val saved = fetched.copy(enabled = effectiveEnabled)
+                        val updated = codeShareStore.saveScript(saved)
+                        _codeShareLibrary.value = updated
+                        if (openPreview) {
+                            _codeSharePreviewScript.value = saved
+                        } else {
+                            val verb = if (effectiveEnabled) "Saved & enabled" else "Updated"
+                            _codeShareStatusMessage.value = "$verb $slugKey"
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Failed to fetch $slugKey"
+                        _codeShareError.value = msg
+                        _codeShareStatusMessage.value = msg
+                    },
+                )
+            } finally {
+                if (_codeShareBusySlug.value == slugKey) {
+                    _codeShareBusySlug.value = null
+                }
+            }
+        }
+    }
+
+    fun toggleCodeShareEnabled(fullSlug: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = codeShareStore.setEnabled(fullSlug, enabled)
+            _codeShareLibrary.value = updated
+            val currentPreview = _codeSharePreviewScript.value
+            if (currentPreview != null && currentPreview.fullSlug.equals(fullSlug, ignoreCase = true)) {
+                _codeSharePreviewScript.value = currentPreview.copy(enabled = enabled)
+            }
+            _codeShareStatusMessage.value = if (enabled) {
+                "Enabled $fullSlug for next trace"
+            } else {
+                "Disabled $fullSlug"
+            }
+        }
+    }
+
+    fun deleteCodeShareScript(fullSlug: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = codeShareStore.deleteScript(fullSlug)
+            _codeShareLibrary.value = updated
+            val currentPreview = _codeSharePreviewScript.value
+            if (currentPreview != null && currentPreview.fullSlug.equals(fullSlug, ignoreCase = true)) {
+                _codeSharePreviewScript.value = null
+            }
+            _codeShareStatusMessage.value = "Removed $fullSlug from library"
+        }
+    }
+
+    fun inspectCachedCodeShareScript(script: CachedCodeShareScript) {
+        _codeSharePreviewScript.value = script
+    }
+
+    fun inspectCodeShareSummary(summary: CodeShareSummary) {
+        val cached = _codeShareLibrary.value.firstOrNull {
+            it.fullSlug.equals(summary.fullSlug, ignoreCase = true)
+        }
+        if (cached != null) {
+            _codeSharePreviewScript.value = cached
+        } else {
+            fetchCodeShareScript(
+                rawInput = summary.fullSlug,
+                enableImmediately = false,
+                openPreview = true,
+            )
+        }
+    }
+
+    fun closeCodeSharePreview() {
+        _codeSharePreviewScript.value = null
+    }
+
     fun startTrace(
         avoidRootDetectionOverride: Boolean? = null,
         captureNetworkBodiesOverride: Boolean? = null,
+        codeShareSlugsOverride: List<String>? = null,
     ) {
         val pkg = _selectedPackage.value.trim()
         if (pkg.isEmpty()) return
@@ -357,6 +561,25 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
 
         val addr = fridaAddress()
         viewModelScope.launch(Dispatchers.IO) {
+            val activeCodeShare = if (codeShareSlugsOverride != null) {
+                val resolved = ArrayList<CachedCodeShareScript>()
+                for (rawSlug in codeShareSlugsOverride) {
+                    val pair = CodeShareClient.parseSlug(rawSlug) ?: continue
+                    val fullSlug = "${pair.first}/${pair.second}"
+                    val cached = codeShareStore.getScript(fullSlug)
+                    val script = cached ?: codeShareClient.fetchProject(pair.first, pair.second).getOrNull()?.let { fetched ->
+                        val saved = fetched.copy(enabled = true)
+                        _codeShareLibrary.value = codeShareStore.saveScript(saved)
+                        saved
+                    }
+                    if (script != null) {
+                        resolved.add(script)
+                    }
+                }
+                resolved
+            } else {
+                codeShareStore.getEnabledScripts()
+            }
             engine.startTrace(
                 packageName = pkg,
                 attachMode = mode,
@@ -364,6 +587,7 @@ class FridaScopeViewModel(application: Application) : AndroidViewModel(applicati
                 address = addr,
                 avoidRootDetection = avoidRoot,
                 captureNetworkBodies = captureBodies,
+                codeShareScripts = activeCodeShare,
             )
             engine.listRunningProcesses(addr).onSuccess { processes ->
                 _runningPids.value = mapRunningPids(processes)

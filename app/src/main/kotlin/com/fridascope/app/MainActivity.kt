@@ -8,31 +8,59 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.fridascope.app.service.TraceForegroundService
 import com.fridascope.app.ui.AboutScreen
 import com.fridascope.app.ui.AppSelectorScreen
+import com.fridascope.app.ui.CodeShareScreen
 import com.fridascope.app.ui.EventDetailScreen
+import com.fridascope.app.ui.FridaColors
 import com.fridascope.app.ui.FridaScopeTheme
 import com.fridascope.app.ui.LiveReportScreen
 import com.fridascope.app.ui.SettingsScreen
 import com.fridascope.engine.model.AttachMode
 import com.fridascope.engine.model.HookProfile
+import com.fridascope.engine.model.TraceStatus
 import java.util.Locale
 
 private object Routes {
@@ -41,7 +69,39 @@ private object Routes {
     const val EVENT_DETAIL = "event_detail"
     const val SETTINGS = "settings"
     const val ABOUT = "about"
+    const val CODESHARE = "codeshare"
 }
+
+private data class ShellDestination(
+    val route: String,
+    val label: String,
+    val icon: ImageVector,
+)
+
+private val SHELL_DESTINATIONS = listOf(
+    ShellDestination(
+        route = Routes.APP_SELECTOR,
+        label = "Apps",
+        icon = Icons.Default.Home,
+    ),
+    ShellDestination(
+        route = Routes.LIVE_REPORT,
+        label = "Trace",
+        icon = Icons.Default.PlayArrow,
+    ),
+    ShellDestination(
+        route = Routes.CODESHARE,
+        label = "CodeShare",
+        icon = Icons.Default.Star,
+    ),
+    ShellDestination(
+        route = Routes.SETTINGS,
+        label = "Settings",
+        icon = Icons.Default.Settings,
+    ),
+)
+
+private val SHELL_ROUTES = SHELL_DESTINATIONS.map { it.route }.toSet()
 
 private data class DebugAutomationRequest(
     val id: Int,
@@ -51,6 +111,7 @@ private data class DebugAutomationRequest(
     val autoStart: Boolean,
     val avoidRootDetectionOverride: Boolean?,
     val captureNetworkBodiesOverride: Boolean?,
+    val codeShareSlugsOverride: List<String>?,
 )
 
 class MainActivity : ComponentActivity() {
@@ -109,6 +170,7 @@ class MainActivity : ComponentActivity() {
         val resolvedRoute = when (requestedScreen) {
             "settings" -> Routes.SETTINGS
             "about" -> Routes.ABOUT
+            "codeshare" -> Routes.CODESHARE
             "live_report" -> Routes.LIVE_REPORT
             "app_selector" -> Routes.APP_SELECTOR
             else -> null
@@ -132,10 +194,16 @@ class MainActivity : ComponentActivity() {
         } else {
             null
         }
+        val codeShareSlugsOverride = intent.getStringExtra("codeshare_slugs")
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
 
         if (!autoPkg.isNullOrBlank() ||
             !autoMode.isNullOrBlank() ||
             !autoProfiles.isNullOrBlank() ||
+            codeShareSlugsOverride != null ||
             autoStart
         ) {
             debugRequestCounter += 1
@@ -147,6 +215,7 @@ class MainActivity : ComponentActivity() {
                 autoStart = autoStart,
                 avoidRootDetectionOverride = avoidOverride,
                 captureNetworkBodiesOverride = captureBodiesOverride,
+                codeShareSlugsOverride = codeShareSlugsOverride,
             )
         }
     }
@@ -172,23 +241,41 @@ private fun FridaScopeApp(
     vm: FridaScopeViewModel = viewModel(),
 ) {
     val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route
+    val showBottomBar = currentRoute == null || currentRoute in SHELL_ROUTES
+
+    val engineState by vm.engineState.collectAsStateWithLifecycle()
+    val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
+    val enabledCodeShareCount = remember(codeShareLibrary) { codeShareLibrary.count { it.enabled } }
+
+    val navigateToShellTab: (String) -> Unit = { targetRoute ->
+        if (navController.currentDestination?.route != targetRoute) {
+            navController.navigate(targetRoute) {
+                popUpTo(navController.graph.findStartDestination().id) {
+                    saveState = true
+                }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     LaunchedEffect(openLiveReportSignal) {
-        if (openLiveReportSignal > 0 && navController.currentDestination?.route != Routes.LIVE_REPORT) {
-            navController.navigate(Routes.LIVE_REPORT) {
-                launchSingleTop = true
-            }
+        if (openLiveReportSignal > 0) {
+            navigateToShellTab(Routes.LIVE_REPORT)
         }
     }
 
     LaunchedEffect(openScreenSignal) {
         val targetRoute = pendingOpenScreenRoute
-        if (openScreenSignal > 0 &&
-            targetRoute != null &&
-            navController.currentDestination?.route != targetRoute
-        ) {
-            navController.navigate(targetRoute) {
-                launchSingleTop = true
+        if (openScreenSignal > 0 && targetRoute != null) {
+            if (targetRoute in SHELL_ROUTES) {
+                navigateToShellTab(targetRoute)
+            } else if (navController.currentDestination?.route != targetRoute) {
+                navController.navigate(targetRoute) {
+                    launchSingleTop = true
+                }
             }
         }
     }
@@ -210,79 +297,195 @@ private fun FridaScopeApp(
             }
         }
         if (request.autoStart) {
-            navController.navigate(Routes.LIVE_REPORT) {
-                launchSingleTop = true
-            }
+            navigateToShellTab(Routes.LIVE_REPORT)
             vm.startTrace(
                 avoidRootDetectionOverride = request.avoidRootDetectionOverride,
                 captureNetworkBodiesOverride = request.captureNetworkBodiesOverride,
+                codeShareSlugsOverride = request.codeShareSlugsOverride,
             )
         }
     }
 
-    NavHost(
-        navController = navController,
-        startDestination = Routes.APP_SELECTOR,
+    Scaffold(
+        containerColor = FridaColors.Background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         modifier = Modifier
             .fillMaxSize()
             .safeDrawingPadding(),
-    ) {
-        composable(Routes.APP_SELECTOR) {
-            AppSelectorScreen(
-                vm = vm,
-                onOpenLiveReport = {
-                    navController.navigate(Routes.LIVE_REPORT) {
-                        launchSingleTop = true
-                    }
-                },
-                onOpenSettings = {
-                    navController.navigate(Routes.SETTINGS) {
-                        launchSingleTop = true
-                    }
-                },
-            )
+        bottomBar = {
+            if (showBottomBar) {
+                FridaScopeBottomBar(
+                    currentRoute = currentRoute,
+                    traceStatus = engineState.status,
+                    enabledCodeShareCount = enabledCodeShareCount,
+                    onSelectRoute = navigateToShellTab,
+                )
+            }
+        },
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = Routes.APP_SELECTOR,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            composable(Routes.APP_SELECTOR) {
+                AppSelectorScreen(
+                    vm = vm,
+                    onOpenLiveReport = { navigateToShellTab(Routes.LIVE_REPORT) },
+                    onOpenCodeShare = { navigateToShellTab(Routes.CODESHARE) },
+                )
+            }
+            composable(Routes.LIVE_REPORT) {
+                LiveReportScreen(
+                    vm = vm,
+                    onOpenCodeShare = { navigateToShellTab(Routes.CODESHARE) },
+                    onOpenEventDetail = { sessionId, event ->
+                        vm.openEventDetail(sessionId, event)
+                        navController.navigate(Routes.EVENT_DETAIL) {
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+            composable(Routes.EVENT_DETAIL) {
+                EventDetailScreen(
+                    vm = vm,
+                    onBack = {
+                        vm.closeEventDetail()
+                        navController.popBackStack()
+                    },
+                )
+            }
+            composable(Routes.SETTINGS) {
+                SettingsScreen(
+                    vm = vm,
+                    onOpenAbout = {
+                        navController.navigate(Routes.ABOUT) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onOpenCodeShare = { navigateToShellTab(Routes.CODESHARE) },
+                )
+            }
+            composable(Routes.CODESHARE) {
+                CodeShareScreen(vm = vm)
+            }
+            composable(Routes.ABOUT) {
+                AboutScreen(
+                    onBack = { navController.popBackStack() },
+                )
+            }
         }
-        composable(Routes.LIVE_REPORT) {
-            LiveReportScreen(
-                vm = vm,
-                onBack = { navController.popBackStack() },
-                onOpenSettings = {
-                    navController.navigate(Routes.SETTINGS) {
-                        launchSingleTop = true
-                    }
-                },
-                onOpenEventDetail = { sessionId, event ->
-                    vm.openEventDetail(sessionId, event)
-                    navController.navigate(Routes.EVENT_DETAIL) {
-                        launchSingleTop = true
-                    }
-                },
-            )
-        }
-        composable(Routes.EVENT_DETAIL) {
-            EventDetailScreen(
-                vm = vm,
-                onBack = {
-                    vm.closeEventDetail()
-                    navController.popBackStack()
-                },
-            )
-        }
-        composable(Routes.SETTINGS) {
-            SettingsScreen(
-                vm = vm,
-                onBack = { navController.popBackStack() },
-                onOpenAbout = {
-                    navController.navigate(Routes.ABOUT) {
-                        launchSingleTop = true
-                    }
-                },
-            )
-        }
-        composable(Routes.ABOUT) {
-            AboutScreen(
-                onBack = { navController.popBackStack() },
-            )
+    }
+}
+
+@Composable
+private fun FridaScopeBottomBar(
+    currentRoute: String?,
+    traceStatus: TraceStatus,
+    enabledCodeShareCount: Int,
+    onSelectRoute: (String) -> Unit,
+) {
+    Column {
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = FridaColors.SurfaceBorder,
+        )
+        NavigationBar(
+            containerColor = FridaColors.Surface,
+            tonalElevation = 0.dp,
+            windowInsets = WindowInsets(0, 0, 0, 0),
+        ) {
+            SHELL_DESTINATIONS.forEach { dest ->
+                val selected = currentRoute == dest.route
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { onSelectRoute(dest.route) },
+                    icon = {
+                        when (dest.route) {
+                            Routes.LIVE_REPORT -> {
+                                val badgeColor = when (traceStatus) {
+                                    TraceStatus.RUNNING -> FridaColors.Primary
+                                    TraceStatus.CONNECTING -> FridaColors.Warning
+                                    TraceStatus.ERROR -> FridaColors.Danger
+                                    else -> null
+                                }
+                                if (badgeColor != null) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge(
+                                                containerColor = badgeColor,
+                                                modifier = Modifier.size(8.dp),
+                                            )
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = dest.icon,
+                                            contentDescription = dest.label,
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = dest.icon,
+                                        contentDescription = dest.label,
+                                    )
+                                }
+                            }
+                            Routes.CODESHARE -> {
+                                if (enabledCodeShareCount > 0) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge(
+                                                containerColor = FridaColors.Primary,
+                                                contentColor = FridaColors.Background,
+                                            ) {
+                                                Text(
+                                                    text = enabledCodeShareCount.toString(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = dest.icon,
+                                            contentDescription = dest.label,
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = dest.icon,
+                                        contentDescription = dest.label,
+                                    )
+                                }
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = dest.icon,
+                                    contentDescription = dest.label,
+                                )
+                            }
+                        }
+                    },
+                    label = {
+                        Text(
+                            text = dest.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = FridaColors.Primary,
+                        selectedTextColor = FridaColors.Primary,
+                        indicatorColor = FridaColors.Primary.copy(alpha = 0.16f),
+                        unselectedIconColor = FridaColors.TextMuted,
+                        unselectedTextColor = FridaColors.TextMuted,
+                    ),
+                )
+            }
         }
     }
 }

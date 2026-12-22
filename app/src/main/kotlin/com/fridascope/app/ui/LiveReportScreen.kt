@@ -16,23 +16,20 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -49,10 +46,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +76,7 @@ import com.fridascope.app.FridaScopeViewModel
 import com.fridascope.app.filterAndCapEvents
 import com.fridascope.app.formatByteCount
 import com.fridascope.app.resolveDisplayedAvoidRootDetection
+import com.fridascope.app.resolveDisplayedCodeShareSlugs
 import com.fridascope.engine.model.DetectionRecord
 import com.fridascope.engine.model.HookProfile
 import com.fridascope.engine.model.TraceEvent
@@ -91,14 +94,14 @@ private val REPORT_CATEGORIES = listOf(
     "ipc",
     "location",
     "lifecycle",
+    "codeshare",
 )
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LiveReportScreen(
     vm: FridaScopeViewModel,
-    onBack: () -> Unit,
-    onOpenSettings: () -> Unit = {},
+    onOpenCodeShare: () -> Unit = {},
     onOpenEventDetail: (String?, TraceEvent) -> Unit = { _, _ -> },
 ) {
     val engineState by vm.engineState.collectAsStateWithLifecycle()
@@ -111,8 +114,12 @@ fun LiveReportScreen(
     val savedSessions by vm.savedSessions.collectAsStateWithLifecycle()
     val sessionStorageStats by vm.sessionStorageStats.collectAsStateWithLifecycle()
     val viewingSaved by vm.viewingSavedSession.collectAsStateWithLifecycle()
+    val codeShareLibrary by vm.codeShareLibrary.collectAsStateWithLifecycle()
 
     var showSessionsSheet by remember { mutableStateOf(false) }
+    var selectedReportTab by remember { mutableIntStateOf(0) }
+    var detectionSearchQuery by remember { mutableStateOf("") }
+    var selectedDetectionKind by remember { mutableStateOf<String?>(null) }
     var pendingExportSessionId by remember { mutableStateOf<String?>(null) }
     var pendingExportIncludeFullBodies by remember { mutableStateOf(false) }
     var exportChoiceDialogSessionId by remember { mutableStateOf<String?>(null) }
@@ -230,9 +237,17 @@ fun LiveReportScreen(
         engineState = engineState,
         preferenceValue = avoidRootDetection,
     )
+    val displayedCodeShareSlugs = remember(viewingSaved, engineState, codeShareLibrary) {
+        resolveDisplayedCodeShareSlugs(
+            viewingSaved = viewingSaved,
+            engineState = engineState,
+            cachedLibrary = codeShareLibrary,
+        )
+    }
 
     Scaffold(
         containerColor = FridaColors.Background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     ) { innerPadding ->
         Column(
@@ -242,23 +257,12 @@ fun LiveReportScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Top Bar: Back (Apps) + Target Package & Status Pill + Saved Sessions button
+            // Top Bar: Target Package & Status Pill + Saved Sessions button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
-                    onClick = onBack,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back to Apps",
-                    )
-                    Text("Apps", style = MaterialTheme.typography.labelMedium)
-                }
-
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -315,34 +319,19 @@ fun LiveReportScreen(
                     }
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                OutlinedButton(
+                    onClick = {
+                        vm.refreshSavedSessions()
+                        showSessionsSheet = true
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            vm.refreshSavedSessions()
-                            showSessionsSheet = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text("Sessions", style = MaterialTheme.typography.labelMedium)
-                    }
-                    IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Settings,
-                            contentDescription = "Settings",
-                            tint = FridaColors.Secondary,
-                        )
-                    }
+                    Text("Sessions (${savedSessions.size})", style = MaterialTheme.typography.labelMedium)
                 }
             }
 
-            // Active profile badges + transparent Avoid root indicator
-            if (activeProfileLabels.isNotEmpty() || displayedAvoidRootDetection) {
+            // Active profile badges + transparent Avoid root & CodeShare indicators
+            if (activeProfileLabels.isNotEmpty() || displayedAvoidRootDetection || displayedCodeShareSlugs.isNotEmpty()) {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -360,6 +349,23 @@ fun LiveReportScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = FridaColors.Primary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (displayedCodeShareSlugs.isNotEmpty()) {
+                        Surface(
+                            color = Color(0xFF102424),
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(1.dp, Color(0xFF80CBC4).copy(alpha = 0.7f)),
+                            modifier = Modifier.clickable(onClick = onOpenCodeShare),
+                        ) {
+                            Text(
+                                text = "CodeShare: ${displayedCodeShareSlugs.size}",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF80CBC4),
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                             )
                         }
@@ -547,142 +553,218 @@ fun LiveReportScreen(
                 }
             }
 
-            // Dedicated Detection Banner / Panel (prominent, verbatim, ZERO bypass buttons)
-            if (displayedDetections.isNotEmpty()) {
-                DetectionsBanner(detections = displayedDetections)
-            }
-
-            // Category filter chips (All + 6 categories)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FilterChip(
-                    selected = reportFilter.selectedCategories.isEmpty(),
-                    onClick = { vm.clearCategoryFilters() },
-                    label = { Text("All") },
-                )
-                REPORT_CATEGORIES.forEach { category ->
-                    val count = displayedSummary.byCategory[category]
-                    val label = if (count != null && count > 0) "$category ($count)" else category
-                    FilterChip(
-                        selected = category in reportFilter.selectedCategories,
-                        onClick = { vm.toggleCategoryFilter(category) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-
-            // Free-text filter input
-            OutlinedTextField(
-                value = reportFilter.searchQuery,
-                onValueChange = { vm.updateReportSearchQuery(it) },
-                placeholder = { Text("Filter by API, category, or args...") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = null,
-                        tint = FridaColors.TextMuted,
-                    )
-                },
-                trailingIcon = {
-                    if (reportFilter.searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { vm.updateReportSearchQuery("") }) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Clear filter text",
-                                tint = FridaColors.TextMuted,
-                            )
-                        }
+            // Dedicated Tabs: Events vs Detections / Detach Signals
+            val detectionsAccent = if (displayedDetections.isNotEmpty()) FridaColors.Danger else FridaColors.TextMuted
+            val activeTabColor = if (selectedReportTab == 0) FridaColors.Primary else detectionsAccent
+            TabRow(
+                selectedTabIndex = selectedReportTab,
+                containerColor = FridaColors.Surface,
+                contentColor = activeTabColor,
+                indicator = { tabPositions ->
+                    if (selectedReportTab < tabPositions.size) {
+                        TabRowDefaults.SecondaryIndicator(
+                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedReportTab]),
+                            color = activeTabColor,
+                        )
                     }
                 },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // Metrics strip
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)),
             ) {
-                Text(
-                    text = "Events: ${filteredResult.visibleRows.size}/${filteredResult.totalMatchingCount} shown (${displayedEvents.size} total)",
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = FridaColors.Secondary,
+                Tab(
+                    selected = selectedReportTab == 0,
+                    onClick = { selectedReportTab = 0 },
+                    text = {
+                        Text(
+                            text = "Events (${displayedEvents.size})",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selectedReportTab == 0) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selectedReportTab == 0) FridaColors.Primary else FridaColors.TextMuted,
+                            maxLines = 1,
+                        )
+                    },
                 )
-                Text(
-                    text = "dropped=$displayedDropped",
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (displayedDropped > 0) FridaColors.Warning else FridaColors.TextMuted,
-                )
-            }
-
-            // Virtualized event stream (hard capped at 1,000 aggregated rows)
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (filteredResult.visibleRows.isEmpty()) {
-                    item(key = "empty_events") {
-                        Surface(
-                            color = FridaColors.Surface,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
+                Tab(
+                    selected = selectedReportTab == 1,
+                    onClick = { selectedReportTab = 1 },
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
+                            if (displayedDetections.isNotEmpty()) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = FridaColors.Danger,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                             Text(
-                                text = when {
-                                    displayedEvents.isEmpty() && isRunningOrConnecting ->
-                                        "Listening for hooked API calls on $targetPkg..."
-                                    displayedEvents.isEmpty() ->
-                                        "Tap Start to begin tracing $targetPkg."
-                                    else ->
-                                        "No events match the active category/text filters (or view was cleared)."
+                                text = "Detections (${displayedDetections.size})",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selectedReportTab == 1) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selectedReportTab == 1) detectionsAccent else {
+                                    if (displayedDetections.isNotEmpty()) Color(0xFFFF8A80) else FridaColors.TextMuted
                                 },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = FridaColors.TextMuted,
-                                modifier = Modifier.padding(16.dp),
+                                maxLines = 1,
                             )
                         }
-                    }
-                } else {
-                    val activeSessionId = viewingSaved?.sessionId ?: engineState.sessionId
-                    itemsIndexed(
-                        items = filteredResult.visibleRows,
-                        key = { idx, ev -> "$idx:${ev.category}:${ev.api}:${ev.t}" },
-                    ) { _, ev ->
-                        AggregatedEventCard(
-                            event = ev,
-                            onClick = { onOpenEventDetail(activeSessionId, ev) },
+                    },
+                )
+            }
+
+            if (selectedReportTab == 0) {
+                // Category filter chips (All + 6 categories)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = reportFilter.selectedCategories.isEmpty(),
+                        onClick = { vm.clearCategoryFilters() },
+                        label = { Text("All") },
+                    )
+                    REPORT_CATEGORIES.forEach { category ->
+                        val count = displayedSummary.byCategory[category]
+                        val label = if (count != null && count > 0) "$category ($count)" else category
+                        FilterChip(
+                            selected = category in reportFilter.selectedCategories,
+                            onClick = { vm.toggleCategoryFilter(category) },
+                            label = { Text(label) },
                         )
                     }
                 }
 
-                if (filteredResult.overflowCount > 0) {
-                    item(key = "overflow_indicator") {
-                        Surface(
-                            color = FridaColors.PausedSurface,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, FridaColors.Warning.copy(alpha = 0.55f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "+${filteredResult.overflowCount} additional matching rows capped at $DEFAULT_MAX_RENDERED_ROWS — narrow filters or tap Export for complete canonical JSON",
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = FridaColors.Warning,
-                                modifier = Modifier.padding(10.dp),
+                // Free-text filter input
+                OutlinedTextField(
+                    value = reportFilter.searchQuery,
+                    onValueChange = { vm.updateReportSearchQuery(it) },
+                    placeholder = { Text("Filter by API, category, or args...") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = FridaColors.TextMuted,
+                        )
+                    },
+                    trailingIcon = {
+                        if (reportFilter.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { vm.updateReportSearchQuery("") }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear filter text",
+                                    tint = FridaColors.TextMuted,
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Metrics strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Events: ${filteredResult.visibleRows.size}/${filteredResult.totalMatchingCount} shown (${displayedEvents.size} total)",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FridaColors.Secondary,
+                    )
+                    Text(
+                        text = "dropped=$displayedDropped",
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (displayedDropped > 0) FridaColors.Warning else FridaColors.TextMuted,
+                    )
+                }
+
+                // Virtualized event stream (hard capped at 1,000 aggregated rows)
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (filteredResult.visibleRows.isEmpty()) {
+                        item(key = "empty_events") {
+                            Surface(
+                                color = FridaColors.Surface,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = when {
+                                        displayedEvents.isEmpty() && isRunningOrConnecting ->
+                                            "Listening for hooked API calls on $targetPkg..."
+                                        displayedEvents.isEmpty() ->
+                                            "Tap Start to begin tracing $targetPkg."
+                                        else ->
+                                            "No events match the active category/text filters (or view was cleared)."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = FridaColors.TextMuted,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        val activeSessionId = viewingSaved?.sessionId ?: engineState.sessionId
+                        itemsIndexed(
+                            items = filteredResult.visibleRows,
+                            key = { idx, ev -> "$idx:${ev.category}:${ev.api}:${ev.t}" },
+                        ) { _, ev ->
+                            AggregatedEventCard(
+                                event = ev,
+                                onClick = { onOpenEventDetail(activeSessionId, ev) },
                             )
                         }
                     }
+
+                    if (filteredResult.overflowCount > 0) {
+                        item(key = "overflow_indicator") {
+                            Surface(
+                                color = FridaColors.PausedSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, FridaColors.Warning.copy(alpha = 0.55f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "+${filteredResult.overflowCount} additional matching rows capped at $DEFAULT_MAX_RENDERED_ROWS — narrow filters or tap Export for complete canonical JSON",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FridaColors.Warning,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
+                    }
                 }
+            } else {
+                DetectionsTabContent(
+                    detections = displayedDetections,
+                    searchQuery = detectionSearchQuery,
+                    selectedKind = selectedDetectionKind,
+                    onSearchQueryChange = { detectionSearchQuery = it },
+                    onSelectKind = { selectedDetectionKind = it },
+                    onCopyDetection = { line ->
+                        clipboardManager.setText(AnnotatedString(line))
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Copied detection signal")
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
             }
         }
     }
@@ -764,47 +846,185 @@ fun LiveReportScreen(
 }
 
 @Composable
-private fun DetectionsBanner(detections: List<DetectionRecord>) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = FridaColors.DangerSurface),
-        border = BorderStroke(1.dp, FridaColors.DangerBorder),
-        modifier = Modifier.fillMaxWidth(),
+private fun DetectionsTabContent(
+    detections: List<DetectionRecord>,
+    searchQuery: String,
+    selectedKind: String?,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectKind: (String?) -> Unit,
+    onCopyDetection: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val kindCounts = remember(detections) {
+        val counts = LinkedHashMap<String, Int>()
+        for (d in detections) {
+            counts[d.kind] = (counts[d.kind] ?: 0) + 1
+        }
+        counts
+    }
+    val filtered = remember(detections, searchQuery, selectedKind) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        detections.filter { d ->
+            val kindOk = selectedKind == null || d.kind == selectedKind
+            val textOk = q.isEmpty() ||
+                d.kind.lowercase(Locale.US).contains(q) ||
+                d.signal.lowercase(Locale.US).contains(q) ||
+                d.detail.lowercase(Locale.US).contains(q)
+            kindOk && textOk
+        }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
+        if (kindCounts.isNotEmpty()) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Warning,
-                    contentDescription = "Detections alert",
-                    tint = FridaColors.Danger,
-                )
-                Text(
-                    text = "Detections / Detach Signals (${detections.size})",
-                    color = Color(0xFFFF8A80),
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 140.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                detections.forEach { d ->
-                    val detailSuffix = if (d.detail.isNotBlank()) " ${d.detail}" else ""
-                    Text(
-                        text = "[${d.t}s] ${d.kind}: ${d.signal}$detailSuffix",
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = FridaColors.TextPrimary,
+                FilterChip(
+                    selected = selectedKind == null,
+                    onClick = { onSelectKind(null) },
+                    label = { Text("All (${detections.size})") },
+                )
+                kindCounts.forEach { (kind, count) ->
+                    FilterChip(
+                        selected = selectedKind == kind,
+                        onClick = { onSelectKind(if (selectedKind == kind) null else kind) },
+                        label = { Text("$kind ($count)") },
                     )
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            placeholder = { Text("Filter detections by kind, signal, or detail...") },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = null,
+                    tint = FridaColors.TextMuted,
+                )
+            },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSearchQueryChange("") }) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Clear detection filter",
+                            tint = FridaColors.TextMuted,
+                        )
+                    }
+                }
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Text(
+            text = "Detections / Detach Signals: ${filtered.size}/${detections.size} shown (tap any row to copy)",
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (detections.isNotEmpty()) Color(0xFFFF8A80) else FridaColors.TextMuted,
+        )
+
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (filtered.isEmpty()) {
+                item(key = "empty_detections") {
+                    Surface(
+                        color = FridaColors.Surface,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (detections.isEmpty()) {
+                                "No root probes, Frida probes, or unexpected detach signals recorded."
+                            } else {
+                                "No detections match the active filter."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FridaColors.TextMuted,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = filtered,
+                    key = { idx, d -> "$idx:${d.t}:${d.kind}:${d.signal}" },
+                ) { _, d ->
+                    val detailSuffix = if (d.detail.isNotBlank()) " ${d.detail}" else ""
+                    val copyLine = "[${d.t}s] ${d.kind}: ${d.signal}$detailSuffix"
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = FridaColors.DangerSurface),
+                        border = BorderStroke(1.dp, FridaColors.DangerBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onCopyDetection(copyLine) },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%.3fs", d.t),
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = FridaColors.TextMuted,
+                                )
+                                Surface(
+                                    color = FridaColors.Danger.copy(alpha = 0.22f),
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(
+                                        text = d.kind,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFF8A80),
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
+                                Text(
+                                    text = d.signal,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = FridaColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (d.detail.isNotBlank()) {
+                                Text(
+                                    text = d.detail,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = FridaColors.TextPrimary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(FridaColors.Background, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
