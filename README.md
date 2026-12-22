@@ -128,6 +128,12 @@ FridaScope tracks every certificate filename it installs and your original `glob
 
 ---
 
+## Sample Test App
+
+Want a safe, offline target to try FridaScope on before tracing your own apps? Install the bundled **FridaScope Fixture** (`com.fridascope.fixture`) — it includes a 14-scenario high-detail network suite (200/201/302/401/404/500 responses, >4 KB JSON bodies, gzip, binary PNG, form POST, DNS/connect/timeout errors, and raw sockets) plus file, crypto, IPC, location, lifecycle, and root-check demos. See [`docs/test-fixture.md`](docs/test-fixture.md) for build and usage details.
+
+---
+
 ## Hook Profiles
 
 Select any combination of profiles before starting a trace:

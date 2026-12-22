@@ -54,6 +54,11 @@ class MainActivity : Activity() {
             setOnClickListener { runFullFixture() }
         }
 
+        val networkSuiteButton = Button(this).apply {
+            text = "Run High-Detail Network Suite (14 Samples)"
+            setOnClickListener { runNetworkSampleSuite() }
+        }
+
         val rootGuardedButton = Button(this).apply {
             text = "Run Root-Guarded App Check"
             setOnClickListener { runRootGuardedFlow() }
@@ -94,6 +99,7 @@ class MainActivity : Activity() {
             setPadding(48, 72, 48, 48)
             addView(statusView)
             addView(fullFixtureButton)
+            addView(networkSuiteButton)
             addView(rootGuardedButton)
             addView(canarySuiteButton)
             addView(burstButton)
@@ -120,6 +126,7 @@ class MainActivity : Activity() {
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
         val runRootGuarded = intent.getBooleanExtra("run_root_guarded", false)
+        val runNetworkSuite = intent.getBooleanExtra("run_network_suite", false)
         val runCanary = intent.getBooleanExtra("run_canary_suite", false)
         val runFull = intent.getBooleanExtra("run_full_fixture", false)
         val burstCount = intent.getIntExtra("burst_count", 0)
@@ -127,6 +134,7 @@ class MainActivity : Activity() {
 
         when {
             runRootGuarded -> runRootGuardedFlow()
+            runNetworkSuite -> runNetworkSampleSuite()
             runCanary -> runPhase3CanarySuite()
             runFull -> runFullFixture(followedByBurstCount = burstCount.coerceAtLeast(0))
             burstCount > 0 -> runBurstTest(burstCount)
@@ -153,14 +161,21 @@ class MainActivity : Activity() {
                             val reader = BufferedReader(InputStreamReader(input))
                             val requestLine = reader.readLine() ?: ""
                             var contentLength = 0
+                            val headers = LinkedHashMap<String, String>()
                             while (true) {
                                 val line = reader.readLine() ?: break
                                 if (line.isEmpty()) break
-                                if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                                val sep = line.indexOf(':')
+                                if (sep > 0) {
+                                    val key = line.substring(0, sep).trim().lowercase()
+                                    val value = line.substring(sep + 1).trim()
+                                    headers[key] = value
+                                    if (key == "content-length") {
+                                        contentLength = value.toIntOrNull() ?: 0
+                                    }
                                 }
                             }
-                            if (contentLength > 0 && contentLength <= 65536) {
+                            val reqBody = if (contentLength in 1..65536) {
                                 val buf = CharArray(contentLength)
                                 var readTotal = 0
                                 while (readTotal < contentLength) {
@@ -168,6 +183,13 @@ class MainActivity : Activity() {
                                     if (n < 0) break
                                     readTotal += n
                                 }
+                                String(buf, 0, readTotal).toByteArray(Charsets.UTF_8)
+                            } else {
+                                ByteArray(0)
+                            }
+                            val out = c.getOutputStream()
+                            if (NetworkSampleSuite.handleServerRequest(requestLine, headers, reqBody, out)) {
+                                return@use
                             }
                             val isPayloadEcho = requestLine.contains("/api/payload-echo")
                             val body = if (isPayloadEcho) {
@@ -187,7 +209,6 @@ class MainActivity : Activity() {
                                 extraHeaders +
                                 "Content-Length: ${bodyBytes.size}\r\n" +
                                 "Connection: close\r\n\r\n"
-                            val out = c.getOutputStream()
                             out.write(resp.toByteArray(Charsets.UTF_8))
                             out.write(bodyBytes)
                             out.flush()
@@ -207,6 +228,25 @@ class MainActivity : Activity() {
             waited++
         }
         return serverPort
+    }
+
+    private fun runNetworkSampleSuite() {
+        executor.execute {
+            runOnUiThreadSafe {
+                statusView.text = "Running high-detail network sample suite (14 scenarios)..."
+            }
+            val port = awaitLoopbackPort()
+            if (port == 0) {
+                runOnUiThreadSafe {
+                    statusView.text = "Loopback echo server unavailable"
+                }
+                return@execute
+            }
+            val result = NetworkSampleSuite.runAll(port)
+            runOnUiThreadSafe {
+                statusView.text = result.formatSummary(port)
+            }
+        }
     }
 
     private fun runSmokeBatch(iterations: Int) {
