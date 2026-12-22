@@ -8,11 +8,12 @@ import {
   enterInternalFsBypass,
   findNativeExport,
   isDisposed,
+  isFridaInternalCaller,
   isInternalFsBypass,
   leaveInternalFsBypass,
   registerTeardown,
-  safeReadBytesAsUtf8,
-  safeReadUtf8,
+  safeReadBytesFast,
+  safeReadCStringFast,
   safeStr,
 } from "../common/runtime";
 import {
@@ -243,7 +244,7 @@ function shouldInspectReadlinkPath(pathPtr: NativePointer): boolean {
   ) {
     return false;
   }
-  const rawPath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
+  const rawPath = safeReadCStringFast(pathPtr, MAX_PATH_READ_BYTES);
   if (!rawPath) return false;
   if (rawPath.includes("/proc/")) return true;
   return isHiddenRootOrFridaPath(rawPath, getCachedSelfPackageName()) !== null;
@@ -343,7 +344,7 @@ export function installProcMaskingNativeHooks(options?: {
       const buf = Memory.alloc(256);
       const n = toNum(readFn(fd, buf, 255));
       if (n <= 0) return null;
-      const raw = safeReadBytesAsUtf8(buf, Math.min(n, 255)).trim();
+      const raw = safeReadBytesFast(buf, Math.min(n, 255)).trim();
       if (!raw || raw === "<pre-initialized>") {
         return null;
       }
@@ -546,6 +547,11 @@ export function installProcMaskingNativeHooks(options?: {
             if (isDisposed()) return;
             const tid = this.threadId;
             if (isInternalFsBypass(tid)) return;
+            if (isFridaInternalCaller(this.returnAddress)) {
+              enterInternalFsBypass(tid);
+              this._enteredFridaBypass = true;
+              return;
+            }
             const prevDepth = activeOpenDepth.get(tid) ?? 0;
             activeOpenDepth.set(tid, prevDepth + 1);
             this._enteredOpenDepth = true;
@@ -572,8 +578,8 @@ export function installProcMaskingNativeHooks(options?: {
                 return;
               }
 
-              // Read path ONCE per call (never duplicate safeReadUtf8 / findRangeByAddress).
-              const rawPath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
+              // Read path ONCE per call without scanning /proc/self/maps.
+              const rawPath = safeReadCStringFast(pathPtr, MAX_PATH_READ_BYTES);
               if (!rawPath || rawPath === FAKE_MISSING_PATH) return;
 
               // 1. Run observe-only file profile listener FIRST on unmodified path arguments.
@@ -620,6 +626,10 @@ export function installProcMaskingNativeHooks(options?: {
           },
           onLeave(retval) {
             const tid = this.threadId;
+            if (this._enteredFridaBypass === true) {
+              leaveInternalFsBypass(tid);
+              return;
+            }
             if (this._enteredOpenDepth === true) {
               const depth = activeOpenDepth.get(tid) ?? 0;
               if (depth <= 1) {
@@ -730,6 +740,7 @@ export function installProcMaskingNativeHooks(options?: {
       Interceptor.attach(connectAddr, {
         onEnter(args) {
           if (isDisposed()) return;
+          if (isFridaInternalCaller(this.returnAddress)) return;
           try {
             const addrPtr = args[1];
             const addrLen = args[2].toUInt32();
@@ -773,7 +784,7 @@ export function installProcMaskingNativeHooks(options?: {
               const exactLen = isAbstract ? pathMax - 1 : pathMax;
               if (exactLen <= 0) return;
               const pathPtr = isAbstract ? addrPtr.add(3) : addrPtr.add(2);
-              const unixPath = safeReadBytesAsUtf8(pathPtr, exactLen);
+              const unixPath = safeReadBytesFast(pathPtr, exactLen);
               if (!unixPath) return;
 
               const match =
@@ -825,7 +836,7 @@ export function installProcMaskingNativeHooks(options?: {
           if (buf === undefined || len === undefined || len <= 0) return;
           try {
             if (retval.toInt32() !== 0) return;
-            const current = safeReadUtf8(buf, len);
+            const current = safeReadCStringFast(buf, len);
             if (!current || !isFridaThreadName(current)) return;
 
             emitDetection("frida-probe", "libc.pthread_getname_np", current);
@@ -876,7 +887,13 @@ export function installProcMaskingNativeHooks(options?: {
         onEnter(args) {
           if (isDisposed()) return;
           const tid = this.threadId;
-          if (tid === fridaJsThreadId || isInternalFsBypass(tid)) return;
+          if (isInternalFsBypass(tid)) return;
+          if (isFridaInternalCaller(this.returnAddress)) {
+            enterInternalFsBypass(tid);
+            this._enteredFridaBypass = true;
+            return;
+          }
+          if (tid === fridaJsThreadId) return;
           try {
             const pathPtr = args[pathIdx];
             if (pathPtr === undefined || !shouldInspectReadlinkPath(pathPtr)) {
@@ -894,6 +911,10 @@ export function installProcMaskingNativeHooks(options?: {
           }
         },
         onLeave(retval) {
+          if (this._enteredFridaBypass === true) {
+            leaveInternalFsBypass(this.threadId);
+            return;
+          }
           if (isDisposed()) return;
           const buf = this._rlBuf as NativePointer | undefined;
           const bufsiz = this._rlSize as number | undefined;
@@ -902,7 +923,7 @@ export function installProcMaskingNativeHooks(options?: {
             const n = retval.toInt32();
             if (n <= 0) return;
             const readLen = Math.min(n, bufsiz, 1024);
-            const resolved = safeReadBytesAsUtf8(buf, readLen);
+            const resolved = safeReadBytesFast(buf, readLen);
             if (
               !resolved ||
               !isSuspiciousReadlinkTarget(resolved, getCachedSelfPackageName())

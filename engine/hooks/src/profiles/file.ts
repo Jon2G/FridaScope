@@ -4,10 +4,13 @@ import {
   emitDetection,
   emitEvent,
   emitWarning,
+  enterInternalFsBypass,
   findNativeExport,
   isDisposed,
+  isFridaInternalCaller,
   isInternalFsBypass,
-  safeReadUtf8,
+  leaveInternalFsBypass,
+  safeReadCStringFast,
   safeStr,
 } from "../common/runtime";
 
@@ -63,7 +66,13 @@ export function installFileNativeHooks(noiseFilter: boolean): void {
       onEnter(args) {
         if (isDisposed()) return;
         const tid = this.threadId;
-        if (isInternalFsBypass(tid) || activeThreads.has(tid)) {
+        if (isInternalFsBypass(tid)) return;
+        if (isFridaInternalCaller(this.returnAddress)) {
+          enterInternalFsBypass(tid);
+          this._enteredFridaBypass = true;
+          return;
+        }
+        if (activeThreads.has(tid)) {
           this._nested = true;
           return;
         }
@@ -72,7 +81,7 @@ export function installFileNativeHooks(noiseFilter: boolean): void {
         try {
           const pathPtr = args[pathIdx];
           if (!pathPtr.isNull()) {
-            const filePath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
+            const filePath = safeReadCStringFast(pathPtr, MAX_PATH_READ_BYTES);
             if (filePath) {
               handleOpenPath(apiName, filePath, args[flagsIdx].toInt32());
             }
@@ -82,7 +91,11 @@ export function installFileNativeHooks(noiseFilter: boolean): void {
         }
       },
       onLeave() {
-        if (!this._nested) {
+        if (this._enteredFridaBypass === true) {
+          leaveInternalFsBypass(this.threadId);
+          return;
+        }
+        if (this._nested === false) {
           activeThreads.delete(this.threadId);
         }
       },

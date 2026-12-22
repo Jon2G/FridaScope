@@ -10,6 +10,7 @@ import {
   emitEvent,
   emitWarning,
   enterInternalFsBypass,
+  initFridaInternalRanges,
   leaveInternalFsBypass,
   readAgentConfig,
   setJavaTeardownRunner,
@@ -27,6 +28,7 @@ import { installLocationJavaHooks } from "./profiles/location";
 import { installNetworkJavaHooks, installNetworkNativeHooks } from "./profiles/network";
 
 startRuntime();
+initFridaInternalRanges();
 
 const globalScope = globalThis as Record<string, unknown>;
 globalScope.__FRIDASCOPE_PREPARE_CODESHARE__ = () => {

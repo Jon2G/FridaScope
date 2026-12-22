@@ -8,10 +8,11 @@ import {
   findNativeExport,
   isBinaryMediaType,
   isDisposed,
+  isFridaInternalCaller,
   MAX_FULL_BODY_CAPTURE_BYTES,
   prepareCapturedBody,
   registerTeardown,
-  safeReadBytesAsUtf8,
+  safeReadBytesFast,
   safeStr,
   summarizeNativeBuffer,
 } from "../common/runtime";
@@ -1289,6 +1290,7 @@ export function installNetworkNativeHooks(): void {
       Interceptor.attach(connectPtr, {
         onEnter(args) {
           if (isDisposed()) return;
+          if (isFridaInternalCaller(this.returnAddress)) return;
           try {
             const fd = args[0].toInt32();
             const addrPtr = args[1];
@@ -1341,7 +1343,7 @@ export function installNetworkNativeHooks(): void {
               const exactLen = isAbstract ? pathMax - 1 : pathMax;
               if (exactLen > 0) {
                 const pathPtr = isAbstract ? addrPtr.add(3) : addrPtr.add(2);
-                const unixPath = safeReadBytesAsUtf8(pathPtr, exactLen);
+                const unixPath = safeReadBytesFast(pathPtr, exactLen);
                 const probe = classifyPathProbe(unixPath, { includeProcMaps: false });
                 if (probe !== null) {
                   emitDetection(probe.kind, "libc.connect", unixPath);

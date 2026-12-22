@@ -13,6 +13,7 @@ declare global {
     isNull(): boolean;
     add(rhs: number | NativePointer): NativePointer;
     sub(rhs: number | NativePointer): NativePointer;
+    and?(rhs: number | NativePointer): NativePointer;
     not(): NativePointer;
     compare(rhs: number | NativePointer): number;
     toInt32(): number;
@@ -41,10 +42,16 @@ declare global {
     base: NativePointer;
     size: number;
     protection: string;
+    file?: {
+      path: string;
+      offset?: number;
+      size?: number;
+    };
   }
 
   interface InvocationContext {
     threadId: number;
+    returnAddress?: NativePointer;
     [key: string]: any;
   }
 
@@ -55,6 +62,9 @@ declare global {
 
   interface FridaModule {
     name: string;
+    base?: NativePointer;
+    size?: number;
+    path?: string;
     findExportByName(exportName: string): NativePointer | null;
   }
 
@@ -95,7 +105,15 @@ declare global {
     getCurrentThreadId(): number;
     findModuleByName(name: string): FridaModule | null;
     findRangeByAddress?(address: NativePointer): RangeDetails | null;
+    enumerateModules?(): FridaModule[];
+    enumerateRanges?(protection: string): RangeDetails[];
   };
+
+  const Cloak:
+    | {
+        hasRangeContaining?(address: NativePointer): boolean;
+      }
+    | undefined;
 
   const Module: {
     findGlobalExportByName?: (exportName: string) => NativePointer | null;

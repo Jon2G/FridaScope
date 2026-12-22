@@ -118,48 +118,65 @@ function makeBoundedMemoryPtr(bytesOrString, options = {}) {
   const mappedLen = options.mappedLen ?? rawBuf.length;
   const readLog = options.readLog ?? [];
 
-  const makeAt = (pos) => ({
-    _addr: baseAddr + pos,
-    isNull: () => isNull,
-    add: (n) => makeAt(pos + Number(n)),
-    sub: (other) => {
-      const otherAddr = typeof other === "number" ? other : other._addr;
-      const diff = baseAddr + pos - otherAddr;
-      return {
-        toString: () => `0x${diff.toString(16)}`,
-        toUInt32: () => diff >>> 0,
-      };
-    },
-    compare: (other) => {
-      const otherAddr = typeof other === "number" ? other : other._addr;
-      const selfAddr = baseAddr + pos;
-      return selfAddr < otherAddr ? -1 : selfAddr > otherAddr ? 1 : 0;
-    },
-    toString: () => `0x${(baseAddr + pos).toString(16)}`,
-    readU8: () => {
-      if (isNull) throw new Error("NULL deref");
-      readLog.push({ op: "readU8", pos, len: 1 });
-      if (pos < 0 || pos >= mappedLen) {
-        throw new Error(`SIGSEGV at offset ${pos} (mappedLen=${mappedLen})`);
-      }
-      return rawBuf[pos];
-    },
-    readByteArray: (len) => {
-      if (isNull) throw new Error("NULL deref");
-      readLog.push({ op: "readByteArray", pos, len });
-      if (pos < 0 || pos + len > mappedLen) {
-        throw new Error(`SIGSEGV reading [${pos}, ${pos + len}) beyond mappedLen=${mappedLen}`);
-      }
-      const slice = rawBuf.subarray(pos, pos + len);
-      return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
-    },
-    readUtf8String: () => {
-      throw new Error("Unbounded readUtf8String must not be called");
-    },
-    readCString: () => {
-      throw new Error("Unbounded readCString must not be called");
-    },
-  });
+  const makeAt = (pos) => {
+    const obj = {
+      _addr: baseAddr + pos,
+      isNull: () => isNull,
+      add: (n) => makeAt(pos + Number(n)),
+      sub: (other) => {
+        const otherAddr = typeof other === "number" ? other : other._addr;
+        const diff = baseAddr + pos - otherAddr;
+        return {
+          toString: () => `0x${diff.toString(16)}`,
+          toUInt32: () => diff >>> 0,
+        };
+      },
+      compare: (other) => {
+        const otherAddr = typeof other === "number" ? other : other._addr;
+        const selfAddr = baseAddr + pos;
+        return selfAddr < otherAddr ? -1 : selfAddr > otherAddr ? 1 : 0;
+      },
+      toString: () => `0x${(baseAddr + pos).toString(16)}`,
+      readU8: () => {
+        if (isNull) throw new Error("NULL deref");
+        readLog.push({ op: "readU8", pos, len: 1 });
+        if (pos < 0 || pos >= mappedLen) {
+          throw new Error(`SIGSEGV at offset ${pos} (mappedLen=${mappedLen})`);
+        }
+        return rawBuf[pos];
+      },
+      readByteArray: (len) => {
+        if (isNull) throw new Error("NULL deref");
+        readLog.push({ op: "readByteArray", pos, len });
+        if (pos < 0 || pos + len > mappedLen) {
+          throw new Error(`SIGSEGV reading [${pos}, ${pos + len}) beyond mappedLen=${mappedLen}`);
+        }
+        const slice = rawBuf.subarray(pos, pos + len);
+        return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+      },
+      readUtf8String: () => {
+        throw new Error("Unbounded readUtf8String must not be called");
+      },
+      readCString: () => {
+        throw new Error("Unbounded readCString must not be called");
+      },
+    };
+    if (options.omitAnd !== true) {
+      obj.and =
+        typeof options.customAnd === "function"
+          ? (rhs) => options.customAnd(baseAddr + pos, rhs)
+          : (rhs) => {
+              const mask = typeof rhs === "number" ? rhs : rhs._addr;
+              const masked = (baseAddr + pos) & mask;
+              const res = { toString: () => `0x${(masked >>> 0).toString(16)}` };
+              if (options.omitToUInt32 !== true) {
+                res.toUInt32 = () => masked >>> 0;
+              }
+              return res;
+            };
+    }
+    return obj;
+  };
 
   return makeAt(offset);
 }
@@ -1640,6 +1657,14 @@ function makeFridaNativeHarness(exportImpls = {}, options = {}) {
         const otherAddr = typeof other === "number" ? other : other._addr;
         return addr < otherAddr ? -1 : addr > otherAddr ? 1 : 0;
       },
+      and: (rhs) => {
+        const mask = typeof rhs === "number" ? rhs : rhs._addr;
+        const masked =
+          addr >= 0 && mask >= 0
+            ? Number(BigInt(Math.trunc(addr)) & BigInt(Math.trunc(mask)))
+            : addr & mask;
+        return makePtrObj(masked);
+      },
       not: () => makePtrObj(-1),
       toInt32: () => addr | 0,
       toUInt32: () => addr >>> 0,
@@ -1656,6 +1681,18 @@ function makeFridaNativeHarness(exportImpls = {}, options = {}) {
           throw new Error(`Invalid writeU8 at ${addr}`);
         }
         backingBuf[offset] = v & 0xff;
+      },
+      readU16: () => {
+        if (!backingBuf || offset < 0 || offset + 2 > backingBuf.length) {
+          throw new Error(`Invalid readU16 at ${addr}`);
+        }
+        return backingBuf.readUInt16LE(offset);
+      },
+      writeU16: (v) => {
+        if (!backingBuf || offset < 0 || offset + 2 > backingBuf.length) {
+          throw new Error(`Invalid writeU16 at ${addr}`);
+        }
+        backingBuf.writeUInt16LE(v & 0xffff, offset);
       },
       readS32: () => {
         if (!backingBuf || offset < 0 || offset + 4 > backingBuf.length) {
@@ -1774,14 +1811,17 @@ function makeFridaNativeHarness(exportImpls = {}, options = {}) {
     },
   };
 
-  const invokeHook = (name, args, origFn, threadId = 200) => {
+  const invokeHook = (name, args, origFn, threadId = 200, returnAddress = undefined) => {
     const addrPtr = exportAddrByName.get(name);
     const hook = addrPtr ? hooks.get(addrPtr.toString()) : undefined;
     assert.ok(hook, `Expected Interceptor.attach hook on ${name}`);
     const prevTid = currentThreadId;
     currentThreadId = threadId;
     try {
-      const ctx = { threadId };
+      const ctx =
+        returnAddress !== undefined
+          ? { threadId, returnAddress: ptrFn(returnAddress) }
+          : { threadId };
       const mutableArgs = [...args];
       hook.onEnter?.call(ctx, mutableArgs);
       let current = origFn(mutableArgs);
@@ -1810,6 +1850,10 @@ function makeFridaNativeHarness(exportImpls = {}, options = {}) {
     alloc,
     allocUtf8String,
     invokeHook,
+    getHook: (name) => {
+      const addrPtr = exportAddrByName.get(name);
+      return addrPtr ? hooks.get(addrPtr.toString()) : undefined;
+    },
     setThreadId: (tid) => { currentThreadId = tid; },
   };
 }
@@ -2328,4 +2372,1005 @@ test("codeshare_compat exposes globalThis.Java and Frida 16->17 Module/Memory sh
     batches[0].events[0].args.script,
     "ravanmalik13/bypass-all-root-detection--methods"
   );
+});
+
+function makeBigIntPtr(value) {
+  if (typeof value === "object" && value !== null && typeof value._bi === "bigint") {
+    return value;
+  }
+  const bi = typeof value === "bigint" ? value : BigInt(value);
+  return {
+    _bi: bi,
+    isNull: () => bi === 0n,
+    add: (n) => makeBigIntPtr(bi + (typeof n === "bigint" ? n : BigInt(n))),
+    sub: (other) => {
+      const obi = typeof other === "object" && other !== null ? other._bi : BigInt(other);
+      return makeBigIntPtr(bi - obi);
+    },
+    and: (rhs) => {
+      const rbi = typeof rhs === "object" && rhs !== null ? rhs._bi : BigInt(rhs);
+      return makeBigIntPtr(bi & rbi);
+    },
+    compare: (other) => {
+      const obi = typeof other === "object" && other !== null ? other._bi : BigInt(other);
+      return bi < obi ? -1 : bi > obi ? 1 : 0;
+    },
+    toUInt32: () => Number(bi & 0xffffffffn),
+    toString: () => `0x${bi.toString(16)}`,
+  };
+}
+
+function makeSockaddrInet(harness, ipOctets, port) {
+  const buf = harness.alloc(16);
+  const raw = new Uint8Array(16);
+  raw[0] = 2; // AF_INET
+  raw[1] = 0;
+  raw[2] = (port >> 8) & 0xff;
+  raw[3] = port & 0xff;
+  raw[4] = ipOctets[0];
+  raw[5] = ipOctets[1];
+  raw[6] = ipOctets[2];
+  raw[7] = ipOctets[3];
+  buf.writeByteArray(raw.buffer);
+  return buf;
+}
+
+function makeSockaddrUnix(harness, pathStr, abstract = false) {
+  const pathBytes = Buffer.from(pathStr, "utf8");
+  const totalLen = 2 + (abstract ? 1 : 0) + pathBytes.length + (abstract ? 0 : 1);
+  const buf = harness.alloc(Math.max(totalLen, 16));
+  const raw = new Uint8Array(totalLen);
+  raw[0] = 1; // AF_UNIX
+  raw[1] = 0;
+  if (abstract) {
+    raw[2] = 0;
+    raw.set(pathBytes, 3);
+  } else {
+    raw.set(pathBytes, 2);
+    raw[2 + pathBytes.length] = 0;
+  }
+  buf.writeByteArray(raw.buffer);
+  return { ptr: buf, len: totalLen };
+}
+
+test("regression: parseFridaInternalRangesFromMaps preserves >2^53 64-bit precision, coalesces segments, and filters non-exec/non-Frida mappings", async () => {
+  const { exports: rt } = await loadTsModuleInVm("src/common/runtime.ts", {
+    ptr: makeBigIntPtr,
+  });
+
+  // Deliberately unsorted, overlapping, contiguous, non-exec, and > 2^53 addresses
+  // (0x7fff123456789001n and 0x7fff123456789002n collapse to the same JS Number).
+  const mapsFixture = [
+    "70000000-70080000 r-xp 00000000 fd:00 10 /apex/com.android.runtime/lib64/bionic/libc.so",
+    "71000000-71050000 r-xp 00000000 fd:01 11 /data/app/~~abc==/com.example/oat/arm64/app.odex",
+    "72000000-72010000 r-xp 00000000 00:00 0 [vdso]",
+    "72010000-72020000 r-xp 00000000 00:00 0",
+    // Contiguous + overlapping r-xp /memfd:frida-agent-64.so (deleted) segments at > 2^53
+    "7fff12345678a000-7fff12345678b001 r-xp 00010000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    "7fff123456789001-7fff12345678a000 r-xp 00000000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    "7fff12345678a800-7fff12345678c003 r-xp 00018000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    // Non-executable Frida mappings MUST be excluded
+    "7fff12345678c003-7fff123456790000 r--p 00020000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    "7fff123456790000-7fff123456798000 rw-p 00024000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    "7fff123456798000-7fff1234567a0000 ---p 0002c000 00:01 42 /memfd:frida-agent-64.so (deleted)",
+    // Disk-backed frida-agent-64.so & frida-gadget.so executable segments
+    "7fff200000001000-7fff200000020000 r-xp 00000000 fd:02 55 /data/local/tmp/re.frida.server/frida-agent-64.so",
+    "7fff200000020000-7fff200000030000 r--p 0001f000 fd:02 55 /data/local/tmp/re.frida.server/frida-agent-64.so",
+    "7fff300000000000-7fff300000010000 r-xp 00000000 fd:03 66 /data/app/lib/arm64/frida-gadget.so\r",
+    "",
+  ].join("\n");
+
+  const ranges = rt.parseFridaInternalRangesFromMaps(mapsFixture);
+  assert.equal(ranges.length, 3, "3 coalesced executable Frida ranges expected");
+
+  // Exact BigInt low-bit verification proves zero JS Number precision loss
+  assert.equal(ranges[0].start._bi, 0x7fff123456789001n);
+  assert.equal(ranges[0].end._bi, 0x7fff12345678c003n);
+  assert.equal(ranges[1].start._bi, 0x7fff200000001000n);
+  assert.equal(ranges[1].end._bi, 0x7fff200000020000n);
+  assert.equal(ranges[2].start._bi, 0x7fff300000000000n);
+  assert.equal(ranges[2].end._bi, 0x7fff300000010000n);
+
+  // Verify boundary precision with isFridaInternalCaller on >2^53 endpoints
+  rt.setFridaInternalRangesForTest(ranges);
+  assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff123456789000n)), false);
+  assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff123456789001n)), true);
+  assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff12345678c002n)), true);
+  assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff12345678c003n)), false);
+});
+
+test("regression: initFridaInternalRanges streams /proc/self/maps with mid-line splits, Int64 returns, EINTR retry, close(), idempotency, and Cloak fallback", async () => {
+  // Part A: Streaming read with EINTR on openat + read, Int64-like returns, mid-line chunk splits, close(), idempotency
+  {
+    const mapsPayload = Buffer.from(
+      [
+        "60000000-60040000 r-xp 00000000 fd:00 1 /system/lib64/libc.so",
+        "7fff100000000000-7fff100000050000 r-xp 00000000 00:01 2 /memfd:frida-agent-64.so (deleted)",
+        "7fff100000050000-7fff100000080000 r-xp 00050000 00:01 2 /memfd:frida-agent-64.so (deleted)",
+        "7fff100000080000-7fff100000090000 rw-p 00080000 00:01 2 /memfd:frida-agent-64.so (deleted)",
+        "7fff400000000000-7fff400000010000 r-xp 00000000 fd:01 3 /data/local/tmp/re.frida.server/frida-agent-64.so",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    // Split right across the middle of "/memfd:frida-agent-64.so (deleted)"
+    const splitPoints = [0, 35, 95, 130, 210, mapsPayload.length];
+    let chunkIdx = 0;
+    let openatCalls = 0;
+    let readCalls = 0;
+    let injectedReadEintr = false;
+    const closedFds = [];
+    let errnoVal = 0;
+    let cloakCalls = 0;
+
+    const harness = makeFridaNativeHarness({
+      openat: (_dirfd, pathPtr) => {
+        openatCalls += 1;
+        assert.equal(pathPtr.readNullTermUtf8(), "/proc/self/maps");
+        if (openatCalls === 1) {
+          errnoVal = 4; // EINTR
+          return { toNumber: () => -1 };
+        }
+        errnoVal = 0;
+        return { toNumber: () => 42 };
+      },
+      read: (fd, bufPtr, count) => {
+        assert.equal(fd, 42);
+        readCalls += 1;
+        if (!injectedReadEintr && chunkIdx === 2) {
+          injectedReadEintr = true;
+          errnoVal = 4; // EINTR
+          return { toNumber: () => -1 };
+        }
+        errnoVal = 0;
+        if (chunkIdx >= splitPoints.length - 1) {
+          return { toNumber: () => 0 };
+        }
+        const slice = mapsPayload.subarray(splitPoints[chunkIdx], splitPoints[chunkIdx + 1]);
+        chunkIdx += 1;
+        assert.ok(slice.length <= Number(count));
+        bufPtr.writeByteArray(slice);
+        return { toNumber: () => slice.length };
+      },
+      close: (fd) => {
+        closedFds.push(fd);
+        return 0;
+      },
+      __errno: () => ({
+        isNull: () => false,
+        readS32: () => errnoVal,
+      }),
+    });
+
+    const { exports: rt } = await loadTsModuleInVm("src/common/runtime.ts", {
+      ...harness.globals,
+      ptr: makeBigIntPtr,
+      Cloak: {
+        hasRangeContaining: (addr) => {
+          cloakCalls += 1;
+          return addr._bi === 0xdeadbeefn;
+        },
+      },
+    });
+
+    const firstCount = rt.initFridaInternalRanges();
+    assert.equal(firstCount, 2, "expected 2 coalesced ranges from streamed /proc/self/maps");
+    assert.equal(openatCalls, 2, "openat must retry once on EINTR");
+    assert.ok(readCalls >= splitPoints.length + 1, "read must retry on EINTR and drain to EOF");
+    assert.deepEqual(closedFds, [42], "close(fd) must be invoked exactly once");
+
+    // Idempotency: second call must not reopen /proc/self/maps
+    const secondCount = rt.initFridaInternalRanges();
+    assert.equal(secondCount, 2);
+    assert.equal(openatCalls, 2);
+    assert.deepEqual(closedFds, [42]);
+
+    // isFridaInternalCaller: [start, end) semantics + null/NULL + NO Cloak call when ranges populated
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff100000000000n)), true);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff10000004ffffn)), true);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff10000007ffffn)), true);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x7fff100000080000n)), false);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x60001000n)), false);
+    assert.equal(rt.isFridaInternalCaller(null), false);
+    assert.equal(rt.isFridaInternalCaller(undefined), false);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0n)), false);
+    assert.equal(cloakCalls, 0, "Cloak.hasRangeContaining must NOT be called when cached ranges are non-empty");
+
+    // Fallback to Cloak.hasRangeContaining ONLY when fridaInternalRanges is empty
+    rt.setFridaInternalRangesForTest([]);
+    assert.equal(rt.isFridaInternalCaller(null), false);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0n)), false);
+    assert.equal(cloakCalls, 0, "null/NULL must short-circuit before Cloak fallback");
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0xdeadbeefn)), true);
+    assert.equal(rt.isFridaInternalCaller(makeBigIntPtr(0x60001000n)), false);
+    assert.equal(cloakCalls, 2, "Cloak.hasRangeContaining must be consulted when cached ranges are empty");
+  }
+
+  // Part B: close(fd) still runs in finally even when read() throws
+  {
+    const closedFds = [];
+    const harness = makeFridaNativeHarness({
+      openat: () => 77,
+      read: () => {
+        throw new Error("simulated EIO");
+      },
+      close: (fd) => {
+        closedFds.push(fd);
+        return 0;
+      },
+    });
+    const { exports: rt } = await loadTsModuleInVm("src/common/runtime.ts", {
+      ...harness.globals,
+      ptr: makeBigIntPtr,
+    });
+    assert.equal(rt.initFridaInternalRanges(), 0);
+    assert.deepEqual(closedFds, [77], "close(fd) must always run in finally even on read throw");
+  }
+});
+
+test("regression: proc_masking.ts bypasses Frida-internal open/nested __openat, readlink/readlinkat, and libc.connect while still masking genuine app probes", async () => {
+  const createProcMaskingEnv = async () => {
+    const sent = [];
+    const fdContents = new Map();
+    const fdOffsets = new Map();
+    const nativeCalls = { read: 0, write: 0, lseek: 0, close: 0, memfd_create: 0 };
+    let nextMemfd = 200;
+    let errnoVal = 0;
+    let errnoPtr = null;
+
+    const harness = makeFridaNativeHarness({
+      read: (fd, bufPtr, count) => {
+        nativeCalls.read += 1;
+        const spec = fdContents.get(fd);
+        if (!spec) return 0;
+        const pos = fdOffsets.get(fd) ?? 0;
+        if (pos >= spec.bytes.length) return 0;
+        const n = Math.min(Number(count), spec.bytes.length - pos);
+        bufPtr.writeByteArray(spec.bytes.subarray(pos, pos + n));
+        fdOffsets.set(fd, pos + n);
+        return n;
+      },
+      write: (fd, bufPtr, count) => {
+        nativeCalls.write += 1;
+        const n = Number(count);
+        const chunk = Buffer.from(bufPtr.readByteArray(n));
+        const existing = fdContents.get(fd)?.bytes ?? Buffer.alloc(0);
+        fdContents.set(fd, { bytes: Buffer.concat([existing, chunk]) });
+        return n;
+      },
+      lseek: (fd, offset, whence) => {
+        nativeCalls.lseek += 1;
+        if (Number(whence) === 0) fdOffsets.set(fd, Number(offset));
+        return Number(offset);
+      },
+      close: () => {
+        nativeCalls.close += 1;
+        return 0;
+      },
+      unlink: () => 0,
+      __errno: () => {
+        if (errnoPtr === null) errnoPtr = harness.alloc(4);
+        errnoPtr.writeS32(errnoVal);
+        return {
+          ...errnoPtr,
+          readS32: () => errnoVal,
+          writeS32: (v) => {
+            errnoVal = v;
+            errnoPtr.writeS32(v);
+          },
+        };
+      },
+      memfd_create: () => {
+        nativeCalls.memfd_create += 1;
+        const mfd = nextMemfd++;
+        fdContents.set(mfd, { bytes: Buffer.alloc(0) });
+        fdOffsets.set(mfd, 0);
+        return mfd;
+      },
+      open: () => -1,
+      openat: () => -1,
+      __openat: () => -1,
+      readlink: () => -1,
+      readlinkat: () => -1,
+      connect: () => 0,
+    });
+
+    const { exports: mod } = await loadTsSnippetInVm(
+      `export {
+         disposeAll,
+         isInternalFsBypass,
+         setFridaInternalRangesForTest,
+       } from "./src/common/runtime";
+       export {
+         installProcMaskingNativeHooks,
+         setProcMaskingArmed,
+       } from "./src/avoidance/proc_masking";`,
+      {
+        ...harness.globals,
+        send: (msg) => sent.push(msg),
+        recv: () => {},
+      },
+      { mockJava: { use: () => { throw new Error("Java unused"); } } }
+    );
+
+    const fridaRangeStart = harness.ptr(0x70000000);
+    const fridaRangeEnd = harness.ptr(0x70100000);
+    const fridaCaller = harness.ptr(0x70001234);
+    const libcCaller = harness.ptr(0x50004321);
+    const appCaller = harness.ptr(0x60008888);
+
+    mod.setFridaInternalRangesForTest([{ start: fridaRangeStart, end: fridaRangeEnd }]);
+    mod.setProcMaskingArmed(true);
+
+    const observed = [];
+    mod.installProcMaskingNativeHooks({
+      fileOpenObserver: (api, p, flags) => observed.push({ api, path: p, flags }),
+    });
+
+    return {
+      harness,
+      mod,
+      sent,
+      fdContents,
+      fdOffsets,
+      nativeCalls,
+      observed,
+      fridaCaller,
+      libcCaller,
+      appCaller,
+      getErrno: () => errnoVal,
+      resetErrno: () => { errnoVal = 0; },
+    };
+  };
+
+  // 1. Frida-internal open("/proc/self/maps") + nested Bionic __openat (returnAddress in libc.so)
+  const env = await createProcMaskingEnv();
+  const dirtyMaps =
+    "7000-7001 r-xp 0000 fd:00 1 /system/lib64/libc.so\n" +
+    "7002-7003 r-xp 0000 00:01 2 /memfd:frida-agent-64.so (deleted)\n";
+  env.fdContents.set(50, { bytes: Buffer.from(dirtyMaps, "utf8") });
+  env.fdOffsets.set(50, 0);
+
+  const mapsPtr = env.harness.allocUtf8String("/proc/self/maps");
+  let bypassActiveInsideNested = false;
+  let nestedResult = null;
+  const outerRes = env.harness.invokeHook(
+    "open",
+    [mapsPtr, env.harness.ptr(0)],
+    (outerArgs) => {
+      bypassActiveInsideNested = env.mod.isInternalFsBypass(200);
+      nestedResult = env.harness.invokeHook(
+        "__openat",
+        [env.harness.ptr(-100), outerArgs[0], outerArgs[1]],
+        () => env.harness.ptr(50),
+        200,
+        env.libcCaller
+      );
+      return nestedResult.retval;
+    },
+    200,
+    env.fridaCaller
+  );
+
+  assert.equal(bypassActiveInsideNested, true, "Frida-internal open must enter internalFsBypass for nested Bionic calls");
+  assert.equal(env.mod.isInternalFsBypass(200), false, "internalFsBypass must be cleanly restored after onLeave");
+  assert.equal(outerRes.replaced, false);
+  assert.equal(nestedResult.replaced, false);
+  assert.equal(outerRes.retval.toInt32(), 50);
+  assert.deepEqual(env.nativeCalls, { read: 0, write: 0, lseek: 0, close: 0, memfd_create: 0 });
+  assert.equal(env.observed.length, 0);
+  assert.equal(env.sent.filter((m) => m.kind === "detection").length, 0);
+
+  // 2. Genuine app open("/proc/self/maps") STILL detects and masks
+  env.fdContents.set(51, { bytes: Buffer.from(dirtyMaps, "utf8") });
+  env.fdOffsets.set(51, 0);
+  const appOpenRes = env.harness.invokeHook(
+    "open",
+    [mapsPtr, env.harness.ptr(0)],
+    () => env.harness.ptr(51),
+    200,
+    env.appCaller
+  );
+  assert.equal(appOpenRes.replaced, true, "genuine app /proc/self/maps probe must still be masked");
+  assert.equal(env.nativeCalls.memfd_create, 1);
+  const maskedText = env.fdContents.get(appOpenRes.retval.toInt32()).bytes.toString("utf8");
+  assert.ok(maskedText.includes("/system/lib64/libc.so"));
+  assert.equal(maskedText.includes("frida-agent"), false);
+  assert.ok(
+    env.sent.some(
+      (m) => m.kind === "detection" && m.detection_kind === "frida-probe" && m.detail === "/proc/self/maps"
+    )
+  );
+  assert.equal(env.mod.isInternalFsBypass(200), false);
+
+  // 3. readlink / readlinkat Frida-internal bypass + nested propagation vs genuine app masking
+  const fdLinkPtr = env.harness.allocUtf8String("/proc/self/fd/3");
+  const fridaTarget = "/memfd:frida-agent-64.so (deleted)";
+  const rlBufFrida = env.harness.alloc(128);
+  const detCountBeforeRl = env.sent.filter((m) => m.kind === "detection").length;
+  let rlBypassInside = false;
+  const fridaRlRes = env.harness.invokeHook(
+    "readlink",
+    [fdLinkPtr, rlBufFrida, env.harness.ptr(128)],
+    (outerArgs) => {
+      rlBypassInside = env.mod.isInternalFsBypass(200);
+      return env.harness.invokeHook(
+        "readlinkat",
+        [env.harness.ptr(-100), outerArgs[0], outerArgs[1], outerArgs[2]],
+        () => {
+          rlBufFrida.writeUtf8String(fridaTarget);
+          return env.harness.ptr(fridaTarget.length);
+        },
+        200,
+        env.libcCaller
+      ).retval;
+    },
+    200,
+    env.fridaCaller
+  );
+  assert.equal(rlBypassInside, true);
+  assert.equal(env.mod.isInternalFsBypass(200), false);
+  assert.equal(fridaRlRes.replaced, false);
+  assert.equal(fridaRlRes.retval.toInt32(), fridaTarget.length);
+  assert.equal(rlBufFrida.readNullTermUtf8(), fridaTarget);
+  assert.equal(env.sent.filter((m) => m.kind === "detection").length, detCountBeforeRl);
+
+  const rlBufApp = env.harness.alloc(128);
+  env.resetErrno();
+  const appRlRes = env.harness.invokeHook(
+    "readlinkat",
+    [env.harness.ptr(-100), fdLinkPtr, rlBufApp, env.harness.ptr(128)],
+    () => {
+      rlBufApp.writeUtf8String(fridaTarget);
+      return env.harness.ptr(fridaTarget.length);
+    },
+    200,
+    env.appCaller
+  );
+  assert.equal(appRlRes.replaced, true, "genuine app readlinkat of frida memfd must still be masked");
+  assert.equal(appRlRes.retval.toInt32(), -1);
+  assert.equal(env.getErrno(), 2); // ENOENT
+  assert.ok(
+    env.sent.some(
+      (m) => m.kind === "detection" && m.detection_kind === "frida-probe" && m.signal === "libc.readlinkat"
+    )
+  );
+
+  // 4. proc_masking.ts libc.connect Frida-internal bypass vs genuine app masking
+  const fridaInet = makeSockaddrInet(env.harness, [127, 0, 0, 1], 27042);
+  const detCountBeforeConnect = env.sent.filter((m) => m.kind === "detection").length;
+  const fridaConnectRes = env.harness.invokeHook(
+    "connect",
+    [env.harness.ptr(9), fridaInet, env.harness.ptr(16)],
+    () => env.harness.ptr(0),
+    200,
+    env.fridaCaller
+  );
+  assert.equal(fridaConnectRes.args[1]._addr, fridaInet._addr, "Frida-internal connect must not rewrite sockaddr");
+  assert.equal(env.sent.filter((m) => m.kind === "detection").length, detCountBeforeConnect);
+
+  const appConnectRes = env.harness.invokeHook(
+    "connect",
+    [env.harness.ptr(9), fridaInet, env.harness.ptr(16)],
+    () => env.harness.ptr(0),
+    200,
+    env.appCaller
+  );
+  assert.notEqual(appConnectRes.args[1]._addr, fridaInet._addr, "genuine app connect to 127.0.0.1:27042 must be redirected");
+  assert.ok(
+    env.sent.some(
+      (m) => m.kind === "detection" && m.detection_kind === "frida-probe" && m.signal === "libc.connect"
+    )
+  );
+
+  // 5. Mid-call disposeAll() during Frida-internal open still leaves internalFsBypass(tid) === false
+  const envDispose = await createProcMaskingEnv();
+  let bypassBeforeDispose = false;
+  envDispose.harness.invokeHook(
+    "open",
+    [envDispose.harness.allocUtf8String("/proc/self/maps"), envDispose.harness.ptr(0)],
+    () => {
+      bypassBeforeDispose = envDispose.mod.isInternalFsBypass(205);
+      envDispose.mod.disposeAll();
+      return envDispose.harness.ptr(60);
+    },
+    205,
+    envDispose.fridaCaller
+  );
+  assert.equal(bypassBeforeDispose, true);
+  assert.equal(envDispose.mod.isInternalFsBypass(205), false);
+});
+
+test("regression: profiles/file.ts and avoidance/filesystem.ts (fopen/opendir) bypass Frida-internal callers without leaking activeThreads or internalFsBypass", async () => {
+  // Part A: profiles/file.ts open/openat Frida-internal bypass, nested Frida open inside outer app open, & mid-call disposeAll
+  {
+    const sent = [];
+    const harness = makeFridaNativeHarness({
+      open: () => 10,
+      openat: () => 11,
+    });
+    const { exports: mod } = await loadTsSnippetInVm(
+      `export {
+         disposeAll,
+         flushEvents,
+         isInternalFsBypass,
+         setFridaInternalRangesForTest,
+       } from "./src/common/runtime";
+       export { installFileNativeHooks } from "./src/profiles/file";`,
+      {
+        ...harness.globals,
+        send: (msg) => sent.push(msg),
+        recv: () => {},
+      }
+    );
+
+    const fridaCaller = harness.ptr(0x70002000);
+    const libcCaller = harness.ptr(0x50002000);
+    const appCaller = harness.ptr(0x60002000);
+    mod.setFridaInternalRangesForTest([
+      { start: harness.ptr(0x70000000), end: harness.ptr(0x70100000) },
+    ]);
+    mod.installFileNativeHooks(false);
+
+    // 1. Standalone Frida-internal open("/proc/self/maps") + nested openat (libcCaller)
+    let fridaBypassActive = false;
+    harness.invokeHook(
+      "open",
+      [harness.allocUtf8String("/proc/self/maps"), harness.ptr(0)],
+      (outerArgs) => {
+        fridaBypassActive = mod.isInternalFsBypass(300);
+        return harness.invokeHook(
+          "openat",
+          [harness.ptr(-100), outerArgs[0], outerArgs[1]],
+          () => harness.ptr(12),
+          300,
+          libcCaller
+        ).retval;
+      },
+      300,
+      fridaCaller
+    );
+    mod.flushEvents();
+    assert.equal(fridaBypassActive, true);
+    assert.equal(mod.isInternalFsBypass(300), false);
+    assert.equal(sent.filter((m) => m.kind === "detection").length, 0);
+    assert.equal(sent.filter((m) => m.kind === "batch").length, 0);
+
+    // 2. Nested Frida open("/proc/self/maps") INSIDE an outer genuine app open()
+    //    must NOT corrupt activeThreads (so a subsequent nested app openat stays deduplicated!)
+    harness.invokeHook(
+      "open",
+      [harness.allocUtf8String("/data/user/0/com.example/files/outer.db"), harness.ptr(0)],
+      () => {
+        // Frida reads /proc/self/maps mid-syscall on the same thread
+        harness.invokeHook(
+          "open",
+          [harness.allocUtf8String("/proc/self/maps"), harness.ptr(0)],
+          () => harness.ptr(13),
+          300,
+          fridaCaller
+        );
+        // Inner Bionic openat for the outer app call must STILL see activeThreads.has(300)
+        harness.invokeHook(
+          "openat",
+          [harness.ptr(-100), harness.allocUtf8String("/data/user/0/com.example/files/inner.db"), harness.ptr(0)],
+          () => harness.ptr(14),
+          300,
+          libcCaller
+        );
+        return harness.ptr(14);
+      },
+      300,
+      appCaller
+    );
+    mod.flushEvents();
+
+    const fileEvents = sent
+      .filter((m) => m.kind === "batch")
+      .flatMap((m) => m.events);
+    assert.equal(fileEvents.length, 1, "outer app open must emit once; nested Frida open must not corrupt activeThreads");
+    assert.equal(fileEvents[0].args.path, "/data/user/0/com.example/files/outer.db");
+    assert.equal(sent.filter((m) => m.kind === "detection").length, 0);
+    assert.equal(mod.isInternalFsBypass(300), false);
+
+    // 3. Subsequent genuine app open("/proc/self/maps") proves neither activeThreads nor internalFsBypass leaked
+    harness.invokeHook(
+      "open",
+      [harness.allocUtf8String("/proc/self/maps"), harness.ptr(0)],
+      () => harness.ptr(15),
+      300,
+      appCaller
+    );
+    assert.ok(
+      sent.some(
+        (m) => m.kind === "detection" && m.detection_kind === "frida-probe" && m.detail === "/proc/self/maps"
+      )
+    );
+
+    // 4. Mid-call disposeAll() during Frida-internal open restores internalFsBypass cleanly
+    harness.invokeHook(
+      "open",
+      [harness.allocUtf8String("/proc/self/maps"), harness.ptr(0)],
+      () => {
+        mod.disposeAll();
+        return harness.ptr(16);
+      },
+      301,
+      fridaCaller
+    );
+    assert.equal(mod.isInternalFsBypass(301), false);
+  }
+
+  // Part B: avoidance/filesystem.ts fopen/opendir nested bypass propagation into proc_masking.ts openat + mid-call disposeAll
+  {
+    const createFsAndProcEnv = async () => {
+      const sent = [];
+      let memfdCreateCalls = 0;
+      const harness = makeFridaNativeHarness({
+        read: () => 0,
+        write: (_fd, _buf, n) => Number(n),
+        lseek: () => 0,
+        close: () => 0,
+        unlink: () => 0,
+        memfd_create: () => {
+          memfdCreateCalls += 1;
+          return 150 + memfdCreateCalls;
+        },
+        openat: () => 25,
+        fopen: () => harness.ptr(0x900000),
+        opendir: () => harness.ptr(0x910000),
+        access: () => 0,
+      });
+
+      const { exports: mod } = await loadTsSnippetInVm(
+        `export {
+           disposeAll,
+           isInternalFsBypass,
+           setFridaInternalRangesForTest,
+         } from "./src/common/runtime";
+         export { installFilesystemNativeHooks } from "./src/avoidance/filesystem";
+         export {
+           installProcMaskingNativeHooks,
+           setProcMaskingArmed,
+         } from "./src/avoidance/proc_masking";`,
+        {
+          ...harness.globals,
+          send: (msg) => sent.push(msg),
+          recv: () => {},
+        },
+        { mockJava: { use: () => { throw new Error("Java unused"); } } }
+      );
+
+      mod.setFridaInternalRangesForTest([
+        { start: harness.ptr(0x70000000), end: harness.ptr(0x70100000) },
+      ]);
+      mod.setProcMaskingArmed(true);
+      mod.installFilesystemNativeHooks();
+      mod.installProcMaskingNativeHooks();
+
+      return {
+        harness,
+        mod,
+        sent,
+        getMemfdCalls: () => memfdCreateCalls,
+        fridaCaller: harness.ptr(0x70003000),
+        libcCaller: harness.ptr(0x50003000),
+        appCaller: harness.ptr(0x60003000),
+      };
+    };
+
+    const env = await createFsAndProcEnv();
+
+    // Verify fopen & opendir have onLeave while hot access hook omits onLeave
+    assert.equal(typeof env.harness.getHook("fopen")?.onLeave, "function");
+    assert.equal(typeof env.harness.getHook("opendir")?.onLeave, "function");
+    assert.equal(env.harness.getHook("access")?.onLeave, undefined);
+
+    // 1. Frida-internal fopen("/proc/self/maps", "r") -> nested proc_masking openat (libcCaller)
+    const mapsPtr = env.harness.allocUtf8String("/proc/self/maps");
+    let bypassDuringFopen = false;
+    let nestedOpenatRes = null;
+    env.harness.invokeHook(
+      "fopen",
+      [mapsPtr, env.harness.allocUtf8String("r")],
+      () => {
+        bypassDuringFopen = env.mod.isInternalFsBypass(400);
+        nestedOpenatRes = env.harness.invokeHook(
+          "openat",
+          [env.harness.ptr(-100), mapsPtr, env.harness.ptr(0)],
+          () => env.harness.ptr(25),
+          400,
+          env.libcCaller
+        );
+        return env.harness.ptr(0x900000);
+      },
+      400,
+      env.fridaCaller
+    );
+    assert.equal(bypassDuringFopen, true);
+    assert.equal(nestedOpenatRes.replaced, false);
+    assert.equal(env.getMemfdCalls(), 0);
+    assert.equal(env.mod.isInternalFsBypass(400), false);
+    assert.equal(env.sent.filter((m) => m.kind === "detection").length, 0);
+
+    // 2. Frida-internal opendir("/system/xbin/su") -> nested openat (libcCaller)
+    const suPtr = env.harness.allocUtf8String("/system/xbin/su");
+    let bypassDuringOpendir = false;
+    const opendirRes = env.harness.invokeHook(
+      "opendir",
+      [suPtr],
+      () => {
+        bypassDuringOpendir = env.mod.isInternalFsBypass(401);
+        env.harness.invokeHook(
+          "openat",
+          [env.harness.ptr(-100), suPtr, env.harness.ptr(0)],
+          () => env.harness.ptr(26),
+          401,
+          env.libcCaller
+        );
+        return env.harness.ptr(0x910000);
+      },
+      401,
+      env.fridaCaller
+    );
+    assert.equal(bypassDuringOpendir, true);
+    assert.equal(opendirRes.args[0]._addr, suPtr._addr, "Frida-internal opendir must not rewrite path");
+    assert.equal(env.mod.isInternalFsBypass(401), false);
+    assert.equal(env.sent.filter((m) => m.kind === "detection").length, 0);
+
+    // 3. Frida-internal access("/system/xbin/su") skips without rewriting path
+    const accessFridaRes = env.harness.invokeHook(
+      "access",
+      [suPtr, env.harness.ptr(0)],
+      () => env.harness.ptr(0),
+      401,
+      env.fridaCaller
+    );
+    assert.equal(accessFridaRes.args[0]._addr, suPtr._addr);
+    assert.equal(env.sent.filter((m) => m.kind === "detection").length, 0);
+
+    // 4. Genuine app fopen("/system/xbin/su", "r") STILL hides root path and emits root-probe
+    const appFopenRes = env.harness.invokeHook(
+      "fopen",
+      [suPtr, env.harness.allocUtf8String("r")],
+      () => env.harness.ptr(0),
+      402,
+      env.appCaller
+    );
+    assert.notEqual(appFopenRes.args[0]._addr, suPtr._addr);
+    assert.ok(
+      env.sent.some(
+        (m) => m.kind === "detection" && m.detection_kind === "root-probe" && m.signal === "libc.fopen"
+      )
+    );
+
+    // 5. Mid-call disposeAll() inside Frida-internal fopen and opendir still restores internalFsBypass
+    const envDispose = await createFsAndProcEnv();
+    envDispose.harness.invokeHook(
+      "fopen",
+      [envDispose.harness.allocUtf8String("/proc/self/maps"), envDispose.harness.allocUtf8String("r")],
+      () => {
+        assert.equal(envDispose.mod.isInternalFsBypass(405), true);
+        envDispose.mod.disposeAll();
+        return envDispose.harness.ptr(0x900000);
+      },
+      405,
+      envDispose.fridaCaller
+    );
+    assert.equal(envDispose.mod.isInternalFsBypass(405), false);
+  }
+});
+
+test("regression: safeReadCStringFast & safeReadBytesFast do zero findRangeByAddress calls, clamp 4KiB pages safely, and clampReadableBytes guards findRangeByAddress with internalFsBypass", async () => {
+  let findRangeCalls = 0;
+  let bypassStateDuringFindRange = [];
+  let shouldThrowInFindRange = false;
+  let rt = null;
+
+  const loaded = await loadTsModuleInVm("src/common/runtime.ts", {
+    Process: {
+      getCurrentThreadId: () => 777,
+      findRangeByAddress: () => {
+        findRangeCalls += 1;
+        bypassStateDuringFindRange.push(rt.isInternalFsBypass(777));
+        if (shouldThrowInFindRange) {
+          throw new Error("findRange failed");
+        }
+        return null;
+      },
+    },
+  });
+  rt = loaded.exports;
+
+  // 1. Null / NULL / NaN / negative / zero / Infinity safety with ZERO findRangeByAddress calls
+  const samplePtr = makeBoundedMemoryPtr("hello\0world");
+  for (const badLen of [0, -1, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(rt.safeReadCStringFast(samplePtr, badLen), "");
+    assert.equal(rt.safeReadBytesFast(samplePtr, badLen), "");
+  }
+  assert.equal(rt.safeReadCStringFast(null, 64), "");
+  assert.equal(rt.safeReadCStringFast(undefined, 64), "");
+  assert.equal(rt.safeReadCStringFast(makeBoundedMemoryPtr("", { isNull: true }), 64), "");
+  assert.equal(rt.safeReadBytesFast(null, 64), "");
+  assert.equal(rt.safeReadBytesFast(makeBoundedMemoryPtr("", { isNull: true }), 64), "");
+
+  // 2. 4 KiB (0x1000) page-boundary clamping: 0x20ff0 -> only 16 bytes remain before 0x21000 guard page
+  const pageEndLog = [];
+  const nearPageEndPtr = makeBoundedMemoryPtr("hello\0TRAILING_IGNORED", {
+    baseAddr: 0x20ff0,
+    mappedLen: 16, // bytes at 0x21000+ would SIGSEGV
+    readLog: pageEndLog,
+  });
+  assert.equal(rt.safeReadCStringFast(nearPageEndPtr, 512), "hello");
+  assert.equal(pageEndLog.length, 1);
+  assert.equal(pageEndLog[0].op, "readByteArray");
+  assert.equal(pageEndLog[0].len, 16, "first chunk must clamp strictly to 0x1000 - 0xff0 = 16 bytes");
+
+  const bytesPageLog = [];
+  const nearPageBytesPtr = makeBoundedMemoryPtr("0123456789abcdef", {
+    baseAddr: 0x20ff0,
+    mappedLen: 16,
+    readLog: bytesPageLog,
+  });
+  assert.equal(rt.safeReadBytesFast(nearPageBytesPtr, 16), "0123456789abcdef");
+  assert.equal(bytesPageLog.length, 1);
+  assert.equal(bytesPageLog[0].len, 16);
+
+  // 3. Cross-page string starting at 0x20ff8 reads 8 bytes up to 0x21000, then continues on next page
+  const crossPageLog = [];
+  const crossPagePtr = makeBoundedMemoryPtr("01234567/café/🔥\0SECRET", {
+    baseAddr: 0x20ff8,
+    readLog: crossPageLog,
+  });
+  assert.equal(rt.safeReadCStringFast(crossPagePtr, 512), "01234567/café/🔥");
+  assert.equal(crossPageLog[0].len, 8, "first chunk must stop exactly at 0x21000 page boundary");
+  assert.equal(crossPageLog[1].pos, 8, "second chunk must begin at 0x21000");
+
+  // 4. UTF-8 decoding & NUL termination (never leaks post-NUL heap bytes)
+  const utf8Ptr = makeBoundedMemoryPtr("/data/🔥/café.txt\0LEAKED_HEAP");
+  assert.equal(rt.safeReadCStringFast(utf8Ptr, 512), "/data/🔥/café.txt");
+  assert.equal(
+    rt.safeReadBytesFast(utf8Ptr, Buffer.byteLength("/data/🔥/café.txt\0LEAKED_HEAP", "utf8")),
+    "/data/🔥/café.txt"
+  );
+
+  // 5. readU8 fallback when readByteArray throws (e.g. short buffer ending before 64-byte chunk)
+  const fallbackLog = [];
+  const shortGuardPtr = makeBoundedMemoryPtr("/su\0XXXX", {
+    baseAddr: 0x20000,
+    mappedLen: 4,
+    readLog: fallbackLog,
+  });
+  assert.equal(rt.safeReadCStringFast(shortGuardPtr, 512), "/su");
+  assert.ok(fallbackLog.some((r) => r.op === "readU8"), "must fall back to readU8 when readByteArray faults");
+
+  // 6. toUInt32 missing fallback AND non-numeric toString() NaN safety
+  const noToUInt32Log = [];
+  const noToUInt32Ptr = makeBoundedMemoryPtr("ok\0pad", {
+    baseAddr: 0x20ff4,
+    mappedLen: 12,
+    omitToUInt32: true,
+    readLog: noToUInt32Log,
+  });
+  assert.equal(rt.safeReadCStringFast(noToUInt32Ptr, 512), "ok");
+  assert.equal(noToUInt32Log[0].len, 12, "fallback via Number(masked.toString()) must still clamp to 0x1000 - 0xff4 = 12");
+
+  const nanAndPtr = makeBoundedMemoryPtr("safe_nan\0rest", {
+    baseAddr: 0x20000,
+    customAnd: () => ({ toString: () => "not-a-number" }),
+  });
+  assert.equal(rt.safeReadCStringFast(nanAndPtr, 64), "safe_nan");
+
+  // Verify ZERO Process.findRangeByAddress calls across all fast reads
+  assert.equal(findRangeCalls, 0, "safeReadCStringFast/safeReadBytesFast must NEVER call Process.findRangeByAddress");
+
+  // 7. clampReadableBytes (via safeReadUtf8 / safeReadBytesAsUtf8) wraps Process.findRangeByAddress in internalFsBypass
+  assert.equal(rt.isInternalFsBypass(777), false);
+  assert.equal(rt.safeReadUtf8(makeBoundedMemoryPtr("/etc/hosts\0"), 64), "/etc/hosts");
+  assert.equal(rt.safeReadBytesAsUtf8(makeBoundedMemoryPtr("/etc/hosts\0"), 11), "/etc/hosts");
+  assert.equal(findRangeCalls, 2);
+  assert.deepEqual(bypassStateDuringFindRange, [true, true]);
+  assert.equal(rt.isInternalFsBypass(777), false);
+
+  // Even if Process.findRangeByAddress throws, finally must release internalFsBypass(777)
+  shouldThrowInFindRange = true;
+  assert.equal(rt.safeReadUtf8(makeBoundedMemoryPtr("/etc/hosts\0"), 64), "/etc/hosts");
+  assert.equal(findRangeCalls, 3);
+  assert.deepEqual(bypassStateDuringFindRange, [true, true, true]);
+  assert.equal(rt.isInternalFsBypass(777), false);
+});
+
+test("regression: index.ts & profiles/network.ts wiring invariants and network libc.connect Frida-internal bypass", async () => {
+  const srcRoot = path.join(hooksRoot, "src");
+  const indexStripped = stripJsComments(
+    fs.readFileSync(path.join(srcRoot, "index.ts"), "utf8")
+  );
+  const startRuntimeIdx = indexStripped.indexOf("startRuntime()");
+  const initRangesIdx = indexStripped.indexOf("initFridaInternalRanges()");
+  assert.ok(startRuntimeIdx >= 0, "index.ts must call startRuntime()");
+  assert.ok(initRangesIdx > startRuntimeIdx, "index.ts must call initFridaInternalRanges() after startRuntime()");
+
+  for (const hookCall of [
+    "installRootAvoidanceNativeHooks(",
+    "installDetectionNativeHooks(",
+    "installNetworkNativeHooks(",
+    "installFileNativeHooks(",
+    "installCryptoNativeHooks(",
+  ]) {
+    const idx = indexStripped.indexOf(hookCall);
+    assert.ok(idx > initRangesIdx, `index.ts must call initFridaInternalRanges() before ${hookCall}`);
+  }
+
+  // Static invariant on profiles/network.ts: libc.connect uses isFridaInternalCaller + safeReadBytesFast
+  const networkStripped = stripJsComments(
+    fs.readFileSync(path.join(srcRoot, "profiles/network.ts"), "utf8")
+  );
+  assert.ok(
+    networkStripped.includes("isFridaInternalCaller("),
+    "profiles/network.ts must guard libc.connect with isFridaInternalCaller()"
+  );
+  assert.ok(
+    networkStripped.includes("safeReadBytesFast("),
+    "profiles/network.ts must use safeReadBytesFast() on libc.connect AF_UNIX path reads"
+  );
+  const connectSectionStart = networkStripped.indexOf("installNetworkNativeHooks");
+  assert.ok(connectSectionStart >= 0);
+  const connectSection = networkStripped.slice(connectSectionStart);
+  assert.equal(
+    connectSection.includes("safeReadBytesAsUtf8("),
+    false,
+    "profiles/network.ts installNetworkNativeHooks must not call safeReadBytesAsUtf8()"
+  );
+
+  // Runtime VM verification of profiles/network.ts libc.connect Frida-internal bypass + zero findRangeByAddress calls
+  const sent = [];
+  let findRangeCalls = 0;
+  const harness = makeFridaNativeHarness({
+    connect: () => 0,
+    send: () => 0,
+  });
+  harness.globals.Process.findRangeByAddress = () => {
+    findRangeCalls += 1;
+    return null;
+  };
+
+  const { exports: mod } = await loadTsSnippetInVm(
+    `export {
+       flushEvents,
+       setFridaInternalRangesForTest,
+     } from "./src/common/runtime";
+     export { installNetworkNativeHooks } from "./src/profiles/network";`,
+    {
+      ...harness.globals,
+      send: (msg) => sent.push(msg),
+      recv: () => {},
+    },
+    { mockJava: { use: () => { throw new Error("Java unused"); } } }
+  );
+
+  const fridaCaller = harness.ptr(0x70004000);
+  const appCaller = harness.ptr(0x60004000);
+  mod.setFridaInternalRangesForTest([
+    { start: harness.ptr(0x70000000), end: harness.ptr(0x70100000) },
+  ]);
+  mod.installNetworkNativeHooks();
+
+  const inetFridaPort = makeSockaddrInet(harness, [127, 0, 0, 1], 27042);
+  const unixFridaSock = makeSockaddrUnix(harness, "/data/local/tmp/frida-server", false);
+
+  // Frida-internal connect calls must emit ZERO events and ZERO detections
+  harness.invokeHook("connect", [harness.ptr(5), inetFridaPort, harness.ptr(16)], () => harness.ptr(0), 500, fridaCaller);
+  harness.invokeHook("connect", [harness.ptr(6), unixFridaSock.ptr, harness.ptr(unixFridaSock.len)], () => harness.ptr(0), 500, fridaCaller);
+  mod.flushEvents();
+  assert.equal(sent.length, 0, "Frida-internal libc.connect must not emit events or detections");
+
+  // Genuine app connect calls still emit detections with ZERO Process.findRangeByAddress calls
+  harness.invokeHook("connect", [harness.ptr(5), inetFridaPort, harness.ptr(16)], () => harness.ptr(0), 500, appCaller);
+  harness.invokeHook("connect", [harness.ptr(6), unixFridaSock.ptr, harness.ptr(unixFridaSock.len)], () => harness.ptr(0), 500, appCaller);
+  mod.flushEvents();
+  assert.equal(findRangeCalls, 0, "profiles/network.ts AF_UNIX connect must not call Process.findRangeByAddress");
+  const dets = sent.filter((m) => m.kind === "detection");
+  assert.ok(dets.some((d) => d.detection_kind === "frida-probe" && d.detail === "127.0.0.1:27042"));
+  assert.ok(dets.some((d) => d.detection_kind === "frida-probe" && d.detail === "/data/local/tmp/frida-server"));
 });

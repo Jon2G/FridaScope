@@ -5,7 +5,7 @@ import {
   findNativeExport,
   isDisposed,
   registerTeardown,
-  safeReadUtf8,
+  safeReadCStringFast,
   safeStr,
 } from "../common/runtime";
 import { isPlausibleUserPtr } from "./filesystem";
@@ -174,7 +174,7 @@ function getPropCallbackTrampoline(): NativePointer {
             return;
           }
           if (isPlausibleUserPtr(valuePtr)) {
-            const realVal = safeReadUtf8(valuePtr, 92);
+            const realVal = safeReadCStringFast(valuePtr, 92);
             if (realVal.length > 0) {
               const rawSanitized = sanitizeBuildFingerprint(realVal);
               if (rawSanitized !== realVal) {
@@ -569,7 +569,7 @@ export function installPropertiesNativeHooks(): void {
           try {
             const namePtr = args[0];
             if (!maybeSpoofedPropNamePtr(namePtr)) return;
-            const name = safeReadUtf8(namePtr, MAX_PROP_NAME_BYTES);
+            const name = safeReadCStringFast(namePtr, MAX_PROP_NAME_BYTES);
             const target = name ? resolvePropTarget(name) : undefined;
             if (target !== undefined) {
               this._propTarget = target;
@@ -605,7 +605,7 @@ export function installPropertiesNativeHooks(): void {
               valuePtr.writeUtf8String(target.entry.value);
               retval.replace(ptr(target.entry.len));
             } else if (retval.toInt32() > 0) {
-              const realVal = safeReadUtf8(valuePtr, 92);
+              const realVal = safeReadCStringFast(valuePtr, 92);
               if (realVal.length > 0) {
                 const rawSanitized = sanitizeBuildFingerprint(realVal);
                 if (rawSanitized !== realVal) {
@@ -645,7 +645,7 @@ export function installPropertiesNativeHooks(): void {
           try {
             const namePtr = args[0];
             if (!maybeSpoofedPropNamePtr(namePtr)) return;
-            const name = safeReadUtf8(namePtr, MAX_PROP_NAME_BYTES);
+            const name = safeReadCStringFast(namePtr, MAX_PROP_NAME_BYTES);
             const target = name ? resolvePropTarget(name) : undefined;
             if (target !== undefined) {
               this._propTarget = target;
@@ -715,7 +715,7 @@ export function installPropertiesNativeHooks(): void {
               valuePtr.writeUtf8String(target.entry.value);
               retval.replace(ptr(target.entry.len));
             } else if (retval.toInt32() > 0) {
-              const realVal = safeReadUtf8(valuePtr, 92);
+              const realVal = safeReadCStringFast(valuePtr, 92);
               if (realVal.length > 0) {
                 const rawSanitized = sanitizeBuildFingerprint(realVal);
                 if (rawSanitized !== realVal) {

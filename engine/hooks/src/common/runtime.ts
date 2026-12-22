@@ -44,15 +44,360 @@ export const MAX_EVENTS_PER_WINDOW = 200;
 const DETECTION_COOLDOWN_MS = 1000;
 const MAX_DETECTION_KEYS = 256;
 const MAX_SAFE_NATIVE_READ_BYTES = 4096;
+const PAGE_SIZE = 0x1000;
+const PAGE_OFFSET_MASK = 0xfff;
 const PRINTABLE_ASCII_MIN_RATIO = 0.85;
 const HTTP_LIKE_RE =
   /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP\/|^HTTP\/\d(?:\.\d)?\s+\d{3}/;
+
+const FRIDA_INTERNAL_MAP_LINE_RE =
+  /^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+(\S+)\s+\S+\s+\S+\s+\S+(?:\s+(.*))?$/;
+const FRIDA_INTERNAL_PATH_RE =
+  /(?:frida[-_]?(?:agent|gadget)|re\.frida\.server|linjector)/i;
+const MAPS_AT_FDCWD = -100;
+const MAPS_O_RDONLY = 0x0;
+const MAPS_O_CLOEXEC = 0x80000;
+const MAPS_EINTR = 4;
+const MAPS_STREAM_CHUNK_BYTES = 32768;
+const MAPS_STREAM_MAX_BYTES = 32 * 1024 * 1024;
+const MAPS_STREAM_MAX_ITERS = 16384;
+const MAPS_MAX_CARRY_CHARS = 65536;
+
+export interface ExecutableRange {
+  readonly start: NativePointer;
+  readonly end: NativePointer;
+}
 
 const startedAtMs = Date.now();
 const pendingEvents: HookEvent[] = [];
 const teardownCallbacks: Array<() => void> = [];
 const recentDetections = new Map<string, number>();
 const internalFsBypassCounts = new Map<number, number>();
+let fridaInternalRanges: ExecutableRange[] = [];
+let fridaInternalRangesInitialized = false;
+
+function toNum(v: unknown): number {
+  if (typeof v === "number") return v;
+  if (
+    v !== null &&
+    v !== undefined &&
+    typeof (v as { toNumber?: () => number }).toNumber === "function"
+  ) {
+    return (v as { toNumber: () => number }).toNumber();
+  }
+  return Number(v);
+}
+
+function coalesceExecutableRanges(
+  ranges: readonly ExecutableRange[]
+): ExecutableRange[] {
+  if (ranges.length <= 1) {
+    return ranges.length === 1 ? [ranges[0]] : [];
+  }
+  const sorted = [...ranges].sort((a, b) => {
+    const cmp = a.start.compare(b.start);
+    return cmp !== 0 ? cmp : a.end.compare(b.end);
+  });
+  const merged: ExecutableRange[] = [sorted[0]];
+  for (let i = 1; i < sorted.length; i++) {
+    const next = sorted[i];
+    const cur = merged[merged.length - 1];
+    if (next.start.compare(cur.end) <= 0) {
+      if (next.end.compare(cur.end) > 0) {
+        merged[merged.length - 1] = { start: cur.start, end: next.end };
+      }
+    } else {
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+function parseFridaInternalMapsLine(
+  line: string,
+  out: ExecutableRange[]
+): void {
+  if (!line) return;
+  const trimmed = line.endsWith("\r") ? line.slice(0, -1) : line;
+  if (!trimmed) return;
+  const match = FRIDA_INTERNAL_MAP_LINE_RE.exec(trimmed);
+  if (match === null) return;
+  const perms = match[3];
+  if (perms.length < 3 || perms[2] !== "x") return;
+  const pathname = match[4];
+  if (!pathname || !FRIDA_INTERNAL_PATH_RE.test(pathname)) return;
+  try {
+    const start = ptr("0x" + match[1]);
+    const end = ptr("0x" + match[2]);
+    if (start.compare(end) < 0) {
+      out.push({ start, end });
+    }
+  } catch {
+    // Ignore malformed range line.
+  }
+}
+
+export function parseFridaInternalRangesFromMaps(
+  mapsText: string
+): ExecutableRange[] {
+  if (!mapsText) return [];
+  const collected: ExecutableRange[] = [];
+  let lineStart = 0;
+  const len = mapsText.length;
+  while (lineStart < len) {
+    const nl = mapsText.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? len : nl;
+    parseFridaInternalMapsLine(mapsText.slice(lineStart, lineEnd), collected);
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return coalesceExecutableRanges(collected);
+}
+
+export function initFridaInternalRanges(): number {
+  if (fridaInternalRangesInitialized) {
+    return fridaInternalRanges.length;
+  }
+  fridaInternalRangesInitialized = true;
+
+  const collected: ExecutableRange[] = [];
+
+  // Primary discovery: stream /proc/self/maps directly via raw unhooked libc syscalls
+  // so cloaked frida-agent segments (hidden from Process.enumerateRanges) are found.
+  try {
+    if (
+      typeof NativeFunction === "function" &&
+      typeof Memory !== "undefined" &&
+      typeof Memory.alloc === "function" &&
+      typeof Memory.allocUtf8String === "function" &&
+      typeof ptr === "function" &&
+      typeof Process !== "undefined"
+    ) {
+      const openatAddr = findNativeExport(["libc.so"], "openat");
+      const openAddr = findNativeExport(["libc.so"], "open");
+      const readAddr = findNativeExport(["libc.so"], "read");
+      const closeAddr = findNativeExport(["libc.so"], "close");
+      const errnoAddr = findNativeExport(["libc.so"], "__errno");
+
+      if ((openatAddr !== null || openAddr !== null) && readAddr !== null && closeAddr !== null) {
+        const openatFn =
+          openatAddr !== null
+            ? new NativeFunction(openatAddr, "int", ["int", "pointer", "int", "uint"])
+            : null;
+        const openFn =
+          openAddr !== null
+            ? new NativeFunction(openAddr, "int", ["pointer", "int", "uint"])
+            : null;
+        const readFn = new NativeFunction(readAddr, "long", [
+          "int",
+          "pointer",
+          "ulong",
+        ]);
+        const closeFn = new NativeFunction(closeAddr, "int", ["int"]);
+        const errnoFn =
+          errnoAddr !== null
+            ? new NativeFunction(errnoAddr, "pointer", [])
+            : null;
+
+        const getErrno = (): number => {
+          if (errnoFn === null) return 0;
+          try {
+            const p = errnoFn() as NativePointer;
+            return p.isNull() ? 0 : p.readS32();
+          } catch {
+            return 0;
+          }
+        };
+
+        const mapsPathPtr = Memory.allocUtf8String("/proc/self/maps");
+        let fd = -1;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          fd =
+            openatFn !== null
+              ? toNum(
+                  openatFn(
+                    MAPS_AT_FDCWD,
+                    mapsPathPtr,
+                    MAPS_O_RDONLY | MAPS_O_CLOEXEC,
+                    0
+                  )
+                )
+              : openFn !== null
+                ? toNum(openFn(mapsPathPtr, MAPS_O_RDONLY | MAPS_O_CLOEXEC, 0))
+                : -1;
+          if (fd >= 0 || getErrno() !== MAPS_EINTR) {
+            break;
+          }
+        }
+
+        if (fd >= 0) {
+          try {
+            const chunkBuf = Memory.alloc(MAPS_STREAM_CHUNK_BYTES);
+            let totalBytes = 0;
+            let carry = "";
+
+            for (let iter = 0; iter < MAPS_STREAM_MAX_ITERS; iter++) {
+              const remaining = MAPS_STREAM_MAX_BYTES - totalBytes;
+              if (remaining <= 0) break;
+              const toRead = Math.min(MAPS_STREAM_CHUNK_BYTES, remaining);
+              const n = toNum(readFn(fd, chunkBuf, toRead));
+              if (n === 0) break;
+              if (n < 0) {
+                if (getErrno() === MAPS_EINTR) {
+                  continue;
+                }
+                break;
+              }
+              const ab = chunkBuf.readByteArray(n);
+              if (ab === null || ab === undefined) break;
+              totalBytes += n;
+
+              const chunkText = decodeUtf8Bytes(new Uint8Array(ab));
+              let pos = 0;
+              let nl = chunkText.indexOf("\n", pos);
+              if (nl === -1) {
+                if (carry.length + chunkText.length <= MAPS_MAX_CARRY_CHARS) {
+                  carry += chunkText;
+                } else {
+                  carry = "";
+                }
+                continue;
+              }
+
+              parseFridaInternalMapsLine(carry + chunkText.slice(0, nl), collected);
+              carry = "";
+              pos = nl + 1;
+
+              while (pos < chunkText.length) {
+                nl = chunkText.indexOf("\n", pos);
+                if (nl === -1) {
+                  const tail = chunkText.slice(pos);
+                  carry = tail.length <= MAPS_MAX_CARRY_CHARS ? tail : "";
+                  break;
+                }
+                parseFridaInternalMapsLine(chunkText.slice(pos, nl), collected);
+                pos = nl + 1;
+              }
+            }
+
+            if (carry.length > 0) {
+              parseFridaInternalMapsLine(carry, collected);
+            }
+          } finally {
+            try {
+              closeFn(fd);
+            } catch {
+              // Ignore close error.
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Graceful degradation on VM/non-Linux environments.
+  }
+
+  // Fallback discovery when raw /proc/self/maps yielded 0 ranges.
+  if (collected.length === 0 && typeof Process !== "undefined") {
+    try {
+      if (typeof Process.enumerateRanges === "function") {
+        const ranges = Process.enumerateRanges("r-x");
+        if (Array.isArray(ranges)) {
+          for (let i = 0; i < ranges.length; i++) {
+            const r = ranges[i];
+            const path = r?.file?.path;
+            if (
+              path &&
+              FRIDA_INTERNAL_PATH_RE.test(path) &&
+              r.base !== null &&
+              r.base !== undefined &&
+              typeof r.size === "number" &&
+              r.size > 0
+            ) {
+              collected.push({ start: r.base, end: r.base.add(r.size) });
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore enumerateRanges failure.
+    }
+
+    if (collected.length === 0) {
+      try {
+        if (typeof Process.enumerateModules === "function") {
+          const mods = Process.enumerateModules();
+          if (Array.isArray(mods)) {
+            for (let i = 0; i < mods.length; i++) {
+              const m = mods[i];
+              const matchesPath =
+                typeof m?.path === "string" && FRIDA_INTERNAL_PATH_RE.test(m.path);
+              const matchesName =
+                typeof m?.name === "string" && FRIDA_INTERNAL_PATH_RE.test(m.name);
+              if (
+                (matchesPath || matchesName) &&
+                m.base !== null &&
+                m.base !== undefined &&
+                typeof m.size === "number" &&
+                m.size > 0
+              ) {
+                collected.push({ start: m.base, end: m.base.add(m.size) });
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore enumerateModules failure.
+      }
+    }
+  }
+
+  fridaInternalRanges = coalesceExecutableRanges(collected);
+  return fridaInternalRanges.length;
+}
+
+export function isFridaInternalCaller(
+  returnAddress: NativePointer | null | undefined
+): boolean {
+  if (returnAddress === null || returnAddress === undefined) {
+    return false;
+  }
+  try {
+    if (returnAddress.isNull()) {
+      return false;
+    }
+    const count = fridaInternalRanges.length;
+    if (count > 0) {
+      for (let i = 0; i < count; i++) {
+        const range = fridaInternalRanges[i];
+        if (
+          returnAddress.compare(range.start) >= 0 &&
+          returnAddress.compare(range.end) < 0
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (
+      typeof Cloak !== "undefined" &&
+      Cloak !== null &&
+      typeof Cloak.hasRangeContaining === "function"
+    ) {
+      return Boolean(Cloak.hasRangeContaining(returnAddress));
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function setFridaInternalRangesForTest(
+  ranges: readonly ExecutableRange[]
+): void {
+  fridaInternalRanges = coalesceExecutableRanges(ranges);
+  fridaInternalRangesInitialized = true;
+}
 
 export function enterInternalFsBypass(tid: number): void {
   const prev = internalFsBypassCounts.get(tid) ?? 0;
@@ -605,7 +950,19 @@ function clampReadableBytes(ptr: NativePointer, requested: number): number {
       typeof Process !== "undefined" &&
       typeof Process.findRangeByAddress === "function"
     ) {
-      const range = Process.findRangeByAddress(ptr);
+      let bypassTid: number | null = null;
+      if (typeof Process.getCurrentThreadId === "function") {
+        bypassTid = Process.getCurrentThreadId();
+        enterInternalFsBypass(bypassTid);
+      }
+      let range: RangeDetails | null | undefined;
+      try {
+        range = Process.findRangeByAddress(ptr);
+      } finally {
+        if (bypassTid !== null) {
+          leaveInternalFsBypass(bypassTid);
+        }
+      }
       if (range !== null && range !== undefined) {
         if (typeof range.protection === "string" && !range.protection.includes("r")) {
           return 0;
@@ -723,6 +1080,122 @@ export function safeReadUtf8(
   } catch {
     return "";
   }
+}
+
+function computePageAlignedChunkLen(
+  chunkPtr: NativePointer,
+  remaining: number
+): number {
+  let maxChunk = Math.min(UTF8_READ_CHUNK_BYTES, remaining);
+  if (typeof chunkPtr.and === "function") {
+    try {
+      const masked = chunkPtr.and(PAGE_OFFSET_MASK);
+      if (masked !== null && masked !== undefined) {
+        const pageOffset =
+          typeof masked.toUInt32 === "function"
+            ? masked.toUInt32()
+            : Number(masked.toString());
+        if (
+          Number.isFinite(pageOffset) &&
+          pageOffset >= 0 &&
+          pageOffset < PAGE_SIZE
+        ) {
+          const pageRemain = PAGE_SIZE - pageOffset;
+          if (pageRemain < maxChunk) {
+            maxChunk = pageRemain;
+          }
+        }
+      }
+    } catch {
+      // Ignore masking failure and fall back to bounded chunk length.
+    }
+  }
+  return maxChunk >= 1 ? maxChunk : 1;
+}
+
+function readBoundedUtf8Fast(
+  ptr: NativePointer | null | undefined,
+  maxBytes: number
+): string {
+  try {
+    if (
+      ptr === null ||
+      ptr === undefined ||
+      ptr.isNull() ||
+      !Number.isFinite(maxBytes) ||
+      maxBytes <= 0
+    ) {
+      return "";
+    }
+    const limit = Math.min(Math.floor(maxBytes), MAX_SAFE_NATIVE_READ_BYTES);
+    if (limit <= 0) {
+      return "";
+    }
+
+    const collected: number[] = [];
+    let offset = 0;
+
+    while (offset < limit) {
+      const chunkPtr = offset === 0 ? ptr : ptr.add(offset);
+      const chunkLen = computePageAlignedChunkLen(chunkPtr, limit - offset);
+      let ab: ArrayBuffer | null = null;
+      try {
+        ab = chunkPtr.readByteArray(chunkLen);
+      } catch {
+        for (let j = 0; j < chunkLen; j++) {
+          try {
+            const b = (j === 0 ? chunkPtr : chunkPtr.add(j)).readU8();
+            if (b === 0) {
+              return decodeUtf8Bytes(new Uint8Array(collected));
+            }
+            collected.push(b);
+          } catch {
+            return decodeUtf8Bytes(new Uint8Array(collected));
+          }
+        }
+        offset += chunkLen;
+        continue;
+      }
+
+      if (ab === null || ab === undefined) {
+        break;
+      }
+      const chunk = new Uint8Array(ab);
+      if (chunk.length === 0) {
+        break;
+      }
+
+      const effectiveLen = Math.min(chunk.length, limit - offset);
+      const nulIdx = chunk.indexOf(0);
+      const copyLen =
+        nulIdx >= 0 && nulIdx < effectiveLen ? nulIdx : effectiveLen;
+      for (let i = 0; i < copyLen; i++) {
+        collected.push(chunk[i]);
+      }
+      if (nulIdx >= 0 && nulIdx < effectiveLen) {
+        break;
+      }
+      offset += effectiveLen;
+    }
+
+    return decodeUtf8Bytes(new Uint8Array(collected));
+  } catch {
+    return "";
+  }
+}
+
+export function safeReadCStringFast(
+  ptr: NativePointer | null | undefined,
+  maxBytes: number = 512
+): string {
+  return readBoundedUtf8Fast(ptr, maxBytes);
+}
+
+export function safeReadBytesFast(
+  ptr: NativePointer | null | undefined,
+  exactLen: number
+): string {
+  return readBoundedUtf8Fast(ptr, exactLen);
 }
 
 export function isHttpLikeText(text: string): boolean {

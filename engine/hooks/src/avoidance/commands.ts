@@ -5,7 +5,7 @@ import {
   findNativeExport,
   isDisposed,
   registerTeardown,
-  safeReadUtf8,
+  safeReadCStringFast,
   safeStr,
 } from "../common/runtime";
 import { isPlausibleUserPtr } from "./filesystem";
@@ -165,7 +165,7 @@ export function installCommandsNativeHooks(): void {
           try {
             const cmdPtr = args[0];
             if (!isPlausibleUserPtr(cmdPtr)) return;
-            const cmd = safeReadUtf8(cmdPtr, MAX_CMD_READ_BYTES);
+            const cmd = safeReadCStringFast(cmdPtr, MAX_CMD_READ_BYTES);
             if (!cmd) return;
 
             const probe = classifyShellProbe([cmd]);

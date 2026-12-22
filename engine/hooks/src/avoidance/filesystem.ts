@@ -3,11 +3,14 @@ import { classifyPathProbe } from "../common/probes";
 import {
   emitDetection,
   emitWarning,
+  enterInternalFsBypass,
   findNativeExport,
   isDisposed,
+  isFridaInternalCaller,
   isInternalFsBypass,
+  leaveInternalFsBypass,
   registerTeardown,
-  safeReadUtf8,
+  safeReadCStringFast,
   safeStr,
 } from "../common/runtime";
 import {
@@ -238,32 +241,61 @@ export function installFilesystemNativeHooks(): void {
 
     const pathIdx = target.pathIdx;
     const apiName = `libc.${target.name}`;
+    const callsOpenInternally =
+      target.name === "fopen" || target.name === "opendir";
+
+    const handlePath = (args: NativePointer[]): void => {
+      try {
+        const pathPtr = args[pathIdx];
+        if (!isPlausibleUserPtr(pathPtr)) return;
+        if (!maybeHiddenPathPtr(pathPtr)) return;
+        const filePath = safeReadCStringFast(pathPtr, MAX_PATH_READ_BYTES);
+        if (!filePath) return;
+
+        const hidden = isHiddenRootOrFridaPath(
+          filePath,
+          getCachedSelfPackageName()
+        );
+        if (hidden !== null) {
+          emitDetection(hidden.kind, apiName, filePath);
+          args[pathIdx] = missingPtr;
+        }
+      } catch {
+        // Never destabilize native filesystem calls.
+      }
+    };
 
     try {
-      Interceptor.attach(addr, {
-        onEnter(args) {
-          if (isDisposed()) return;
-          if (isInternalFsBypass(this.threadId)) return;
-          try {
-            const pathPtr = args[pathIdx];
-            if (!isPlausibleUserPtr(pathPtr)) return;
-            if (!maybeHiddenPathPtr(pathPtr)) return;
-            const filePath = safeReadUtf8(pathPtr, MAX_PATH_READ_BYTES);
-            if (!filePath) return;
-
-            const hidden = isHiddenRootOrFridaPath(
-              filePath,
-              getCachedSelfPackageName()
-            );
-            if (hidden !== null) {
-              emitDetection(hidden.kind, apiName, filePath);
-              args[pathIdx] = missingPtr;
+      if (callsOpenInternally) {
+        Interceptor.attach(addr, {
+          onEnter(args) {
+            if (isDisposed()) return;
+            const tid = this.threadId;
+            if (isInternalFsBypass(tid)) return;
+            if (isFridaInternalCaller(this.returnAddress)) {
+              enterInternalFsBypass(tid);
+              this._enteredFridaBypass = true;
+              return;
             }
-          } catch {
-            // Never destabilize native filesystem calls.
-          }
-        },
-      });
+            handlePath(args);
+          },
+          onLeave() {
+            if (this._enteredFridaBypass === true) {
+              leaveInternalFsBypass(this.threadId);
+              return;
+            }
+          },
+        });
+      } else {
+        Interceptor.attach(addr, {
+          onEnter(args) {
+            if (isDisposed()) return;
+            if (isInternalFsBypass(this.threadId)) return;
+            if (isFridaInternalCaller(this.returnAddress)) return;
+            handlePath(args);
+          },
+        });
+      }
     } catch (err) {
       emitWarning(`Failed to attach ${apiName} avoidance hook: ${safeStr(err, 180)}`);
     }
